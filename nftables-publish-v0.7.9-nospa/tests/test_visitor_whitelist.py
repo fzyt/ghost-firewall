@@ -29,6 +29,7 @@ timeout（`nft add element ... { ip timeout 600s }`）。
 全部在临时目录里跑：CONFIG_PATH / LISTS_PATH / RULES_PATH 都指到 tmpdir，
 subprocess.run 一律打桩 ⇒ **绝不碰本机 /etc、绝不碰真设备**。
 """
+import datetime
 import importlib.util as ilu
 import json
 import os
@@ -334,17 +335,30 @@ def group3_ruleset_refill():
 # 四、访客列表（行为级）
 # ══════════════════════════════════════════════════════════════════════
 
+def _ts(minutes_ago):
+    """相对当前时间生成访问日志里的时间戳（固定 +08:00 偏移）。
+
+    ⚠️ 为什么不能写死日期：访客接口按时间窗过滤，写死的日期一旦过期
+    （2026-11-17 的样例到了 12 月就再也捞不回来）⇒ 断言会连锁变红。
+    """
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    t = datetime.datetime.now(tz) - datetime.timedelta(minutes=minutes_ago)
+    return t.strftime('%Y-%m-%dT%H:%M:%S+08:00')
+
+
+# 样例取 2 小时前：晚于默认 60 分钟窗口（默认窗口里应当是空的），
+# 又早于 7 天上限（放大窗口要能捞回来）。
 GW_LOG_SAMPLE = (
-    '2026-11-17T23:51:24+08:00 192.168.100.249 GET 200 2764 rt=0.002 '
+    _ts(121) + ' 192.168.100.249 GET 200 2764 rt=0.002 '
     'host="192.168.100.193" uri="/siy/" ua="Mozilla/5.0" ref="-" '
     'auth_user="" auth_dev="dev-abc"\n'
-    '2026-11-17T23:52:21+08:00 192.168.100.249 GET 302 0 rt=0.001 '
+    + _ts(122) + ' 192.168.100.249 GET 302 0 rt=0.001 '
     'host="192.168.100.193" uri="/siy/login" ua="Mozilla/5.0" ref="-" '
     'auth_user="" auth_dev="dev-abc"\n'
-    '2026-11-17T23:53:00+08:00 10.0.0.9 GET 200 100 rt=0.010 '
+    + _ts(123) + ' 10.0.0.9 GET 200 100 rt=0.010 '
     'host="siyuan.example.com" uri="/" ua="curl/8.23.0" ref="-" '
     'auth_user="" auth_dev=""\n'
-    '2026-11-17T23:54:00+08:00 10.0.0.9 POST 401 12 rt=0.003 '
+    + _ts(124) + ' 10.0.0.9 POST 401 12 rt=0.003 '
     'host="siyuan.example.com" uri="/auth/login" ua="curl/8.23.0" ref="-" '
     'auth_user="" auth_dev=""\n'
 )
@@ -377,7 +391,7 @@ def group4_visitors():
         # ── (b) 有日志 ⇒ 按 IP 聚合 ──
         with open(log_path, 'w', encoding='utf-8') as f:
             f.write(GW_LOG_SAMPLE)
-        # 日志里的时间是 2026-11-17，现在更晚 ⇒ 默认 60 分钟窗口内全是过期的。
+        # 样例是 2 小时前的 ⇒ 默认 60 分钟窗口内全是过期的。
         # 为了测到东西，先看「窗口放到最大」能不能捞回来。
         r = client.get('/api/gateway/visitors?window=10080')
         body = (r.get_json(silent=True) or {}).get('data') or {}
@@ -415,12 +429,12 @@ def group4_visitors():
         # ── (d) 坏行跳过，不让整个接口崩 ──
         with open(log_path, 'a', encoding='utf-8') as f:
             f.write('这不是一行合法的访问日志\n')
-            f.write('2026-11-17T23:55:00+08:00 缺字段\n')
+            f.write(_ts(120) + ' 缺字段\n')
             f.write('\n')
             # nginx 的 access_log 是**多个 worker 追加写**的，偶发会写出
             # 字符交织的半截行（真机实测过 "192.168.100.gzl"）。
             # 正则照样能把它当 IP 收下 ⇒ 访客列表里会出现一条不存在的访客。
-            f.write('2026-11-17T23:56:00+08:00 192.168.100.gzl GET 200 1 rt=0.001 '
+            f.write(_ts(120) + ' 192.168.100.gzl GET 200 1 rt=0.001 '
                     'host="x" uri="/" ua="curl" ref="-" auth_user="" auth_dev=""\n')
         r = client.get('/api/gateway/visitors?window=10080')
         check('日志里有坏行 ⇒ 仍然 200（跳过坏行，不整体失败）',
@@ -470,11 +484,13 @@ def group4_visitors():
         app.GATEWAY_LOG_TAIL_BYTES = 200
         try:
             with open(log_path, 'w', encoding='utf-8') as f:
-                f.write('2026-11-17T23:51:24+08:00 10.0.0.1 GET 200 1 rt=0.001 '
+                # 两条都用「近期」时间戳 ⇒ 10.0.0.1 的缺席只可能来自尾部截断，
+                # 而不是被时间窗滤掉（那样这条断言就白测了）。
+                f.write(_ts(2) + ' 10.0.0.1 GET 200 1 rt=0.001 '
                         'host="old" uri="/old" ua="curl" ref="-" '
                         'auth_user="" auth_dev=""\n')
                 f.write('# ' + 'x' * 400 + '\n')     # 填充，把老记录顶出尾部
-                f.write('2026-11-17T23:59:00+08:00 10.0.0.2 GET 200 1 rt=0.001 '
+                f.write(_ts(1) + ' 10.0.0.2 GET 200 1 rt=0.001 '
                         'host="new" uri="/new" ua="curl" ref="-" '
                         'auth_user="" auth_dev=""\n')
             vis2 = app._read_gateway_visitors(7 * 24 * 3600)
