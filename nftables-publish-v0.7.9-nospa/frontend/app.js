@@ -91,7 +91,7 @@ function app() {
       // 放在一起是因为排查顺序就是「先看事件，再看来源」。
       { id: 'visitors', label: '访客' },
       { id: 'foreign', label: '国外IP拦截' },
-      { id: 'dns-lan', label: 'DNS 局域网解析', icon: '🌐' },
+      { id: 'dns-lan', label: 'DNS 设置', icon: '🌐' },
       { id: 'ddns', label: 'DDNS' },
       { id: 'firewall', label: '防火墙规则' },
       { id: 'lists', label: '名单管理', icon: '📋' },
@@ -123,6 +123,55 @@ function app() {
       items: [],
       total: 0,
       adding: {},          // {ip: true} —— 正在加白名单的 IP，防止连点
+    },
+    dnsPanel: {
+      loading: false,
+      loaded: false,
+      error: '',
+      uciAvailable: true,
+      upstreamMode: 'wan',
+      upstreamServersText: '',
+      conditionalServers: [],
+      wanServers: [],
+      wanSource: '',
+      presets: [],
+      upstreamSaving: false,
+      upstreamMsg: '',
+      autoLocalDomain: null,
+      customLocalDomains: [],
+      localForm: { domain: '', ip: '' },
+      localSaving: false,
+      localError: '',
+      dhcpDnsText: '',
+      dhcpOtherOptionsCount: 0,
+      dhcpLanExists: true,
+      dhcpSaving: false,
+      dhcpMsg: '',
+      testDomain: 'www.baidu.com',
+      testServer: '',
+      testing: false,
+      testResult: null,
+    },
+    knockNotify: {
+      loading: false,
+      loaded: false,
+      saving: false,
+      testing: false,
+      error: '',
+      testResult: null,
+      enabled: false,
+      wan_only: true,
+      smtp_host: 'smtp.qq.com',
+      smtp_port: 465,
+      smtp_security: 'ssl',
+      smtp_user: '',
+      smtp_password: '',
+      clear_password: false,
+      password_set: false,
+      to_email: '',
+      cooldown_seconds: 60,
+      presets: [],
+      runtime: null,
     },
     loading: false,
     saving: false,
@@ -545,6 +594,10 @@ function app() {
         });
       }
       this.networkConfig.wan_pppoe_password = '';
+      if (this.knockNotify) {
+        this.knockNotify.smtp_password = '';
+        this.knockNotify.clear_password = false;
+      }
       this.pwModal = { show: false, old_password: '', new_password: '', confirm_password: '', loading: false, error: '' };
     },
 
@@ -654,6 +707,8 @@ function app() {
         if (this.config.dns_lan_resolver_enabled === undefined) this.config.dns_lan_resolver_enabled = false;
         if (!this.config.dns_lan_servers) this.config.dns_lan_servers = ['192.168.100.218'];
         if (this.config.dns_lan_log === undefined) this.config.dns_lan_log = false;
+        if (!this.config.dns_hijack_mode) this.config.dns_hijack_mode = 'off';
+        if (this.config.dns_hijack_target === undefined) this.config.dns_hijack_target = '';
         if (!this.config.access_mode) this.config.access_mode = 'lan';
         if (!this.config.forward_rules || this.config.forward_rules.length === 0) {
           this.config.forward_rules = [];
@@ -673,6 +728,8 @@ function app() {
         if (this.config.dns_lan_resolver_enabled === undefined) this.config.dns_lan_resolver_enabled = false;
         if (!this.config.dns_lan_servers) this.config.dns_lan_servers = ['192.168.100.218'];
         if (this.config.dns_lan_log === undefined) this.config.dns_lan_log = false;
+        if (!this.config.dns_hijack_mode) this.config.dns_hijack_mode = 'off';
+        if (this.config.dns_hijack_target === undefined) this.config.dns_hijack_target = '';
       } finally {
         this.loading = false;
       }
@@ -1983,6 +2040,275 @@ function app() {
         await this.loadDeviceInfo(true);
       } catch (e) {
         this.deviceInfo.dhcpFormError = e.message || '删除失败';
+      }
+    },
+
+    // ── DNS 综合配置（上游 / 本地解析 / DHCP Option 6 / 解析测试）──
+    async loadDnsConfig() {
+      if (this.dnsPanel.loading) return;
+      this.dnsPanel.loading = true;
+      this.dnsPanel.error = '';
+      try {
+        const r = await api.get('/api/dns/config');
+        const d = unwrap(r) || {};
+        this.dnsPanel.uciAvailable = d.uci_available !== false;
+        const up = d.upstream || {};
+        this.dnsPanel.upstreamMode = up.mode === 'custom' ? 'custom' : 'wan';
+        this.dnsPanel.upstreamServersText = (up.servers || []).join(', ');
+        this.dnsPanel.conditionalServers = up.conditional_servers || [];
+        this.dnsPanel.wanServers = up.wan_servers || [];
+        this.dnsPanel.wanSource = up.wan_source || '';
+        this.dnsPanel.presets = d.presets || [];
+        const loc = d.local_domains || {};
+        this.dnsPanel.autoLocalDomain = loc.auto || null;
+        this.dnsPanel.customLocalDomains = loc.custom || [];
+        const dh = d.dhcp_dns || {};
+        this.dnsPanel.dhcpDnsText = (dh.servers || []).join(', ');
+        this.dnsPanel.dhcpOtherOptionsCount = dh.other_options_count || 0;
+        this.dnsPanel.dhcpLanExists = dh.lan_section_exists !== false;
+        this.dnsPanel.loaded = true;
+      } catch (e) {
+        this.dnsPanel.error = e.message || '加载 DNS 配置失败';
+      } finally {
+        this.dnsPanel.loading = false;
+      }
+    },
+
+    applyDnsPreset(servers) {
+      if (!Array.isArray(servers) || servers.length === 0) return;
+      this.dnsPanel.upstreamMode = 'custom';
+      this.dnsPanel.upstreamServersText = servers.join(', ');
+    },
+
+    async saveDnsUpstream() {
+      if (this.dnsPanel.upstreamSaving) return;
+      this.dnsPanel.upstreamSaving = true;
+      this.dnsPanel.upstreamMsg = '';
+      try {
+        const servers = (this.dnsPanel.upstreamServersText || '')
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean);
+        const r = await api.post('/api/dns/upstream', {
+          mode: this.dnsPanel.upstreamMode,
+          servers: this.dnsPanel.upstreamMode === 'custom' ? servers : [],
+        });
+        const j = unwrap(r) || {};
+        const reloadMsg = (j.reload && j.reload.message) || '';
+        if (!j.reload || j.reload.ok === false) {
+          this.dnsPanel.upstreamMsg = '已保存，但' + (reloadMsg || '未重载 dnsmasq，可能未生效');
+          this.showToast(this.dnsPanel.upstreamMsg, 'error');
+        } else {
+          this.showToast('上游 DNS 已保存并生效', 'success');
+        }
+        await this.loadDnsConfig();
+      } catch (e) {
+        this.dnsPanel.upstreamMsg = e.message || '保存上游 DNS 失败';
+        this.showToast(this.dnsPanel.upstreamMsg, 'error');
+      } finally {
+        this.dnsPanel.upstreamSaving = false;
+      }
+    },
+
+    async addCustomLocalDomain() {
+      if (this.dnsPanel.localSaving) return;
+      const domain = ((this.dnsPanel.localForm && this.dnsPanel.localForm.domain) || '').trim();
+      const ip = ((this.dnsPanel.localForm && this.dnsPanel.localForm.ip) || '').trim();
+      if (!domain || !ip) {
+        this.dnsPanel.localError = '请填写域名和目标 IP';
+        return;
+      }
+      this.dnsPanel.localSaving = true;
+      this.dnsPanel.localError = '';
+      try {
+        const r = await api.post('/api/dns/local-domains', { domain, ip });
+        const j = unwrap(r) || {};
+        const reloadMsg = (j.reload && j.reload.message) || '';
+        if (!j.reload || j.reload.ok === false) {
+          this.dnsPanel.localError = '已保存，但' + (reloadMsg || '未重载 dnsmasq，可能未生效');
+        } else {
+          this.showToast('本地解析已保存并生效', 'success');
+        }
+        this.dnsPanel.localForm = { domain: '', ip: '' };
+        await this.loadDnsConfig();
+      } catch (e) {
+        this.dnsPanel.localError = e.message || '新增本地解析失败';
+      } finally {
+        this.dnsPanel.localSaving = false;
+      }
+    },
+
+    async deleteCustomLocalDomain(item) {
+      if (!item || !item.domain) return;
+      if (!item.managed) {
+        this.dnsPanel.localError = '该条目为 /etc/config/dhcp 手工配置，面板不允许删除';
+        return;
+      }
+      if (!window.confirm('确定删除本地解析「' + item.domain + ' → ' + item.ip + '」？')) return;
+      this.dnsPanel.localError = '';
+      try {
+        const r = await api.delete('/api/dns/local-domains/' + encodeURIComponent(item.domain));
+        const j = unwrap(r) || {};
+        const reloadMsg = (j.reload && j.reload.message) || '';
+        if (!j.reload || j.reload.ok === false) {
+          this.dnsPanel.localError = '已删除，但' + (reloadMsg || '未重载 dnsmasq');
+        } else {
+          this.showToast('本地解析已删除', 'success');
+        }
+        await this.loadDnsConfig();
+      } catch (e) {
+        this.dnsPanel.localError = e.message || '删除本地解析失败';
+      }
+    },
+
+    async saveDhcpDns() {
+      if (this.dnsPanel.dhcpSaving) return;
+      this.dnsPanel.dhcpSaving = true;
+      this.dnsPanel.dhcpMsg = '';
+      try {
+        const servers = (this.dnsPanel.dhcpDnsText || '')
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean);
+        const r = await api.post('/api/dns/dhcp-dns', { servers });
+        const j = unwrap(r) || {};
+        const reloadMsg = (j.reload && j.reload.message) || '';
+        if (!j.reload || j.reload.ok === false) {
+          this.dnsPanel.dhcpMsg = '已保存，但' + (reloadMsg || '未重载 dnsmasq，可能未生效');
+          this.showToast(this.dnsPanel.dhcpMsg, 'error');
+        } else {
+          this.showToast(servers.length ? 'DHCP 下发 DNS 已保存并生效' : '已恢复默认下发路由器自身 DNS', 'success');
+        }
+        await this.loadDnsConfig();
+      } catch (e) {
+        this.dnsPanel.dhcpMsg = e.message || '保存 DHCP DNS 失败';
+        this.showToast(this.dnsPanel.dhcpMsg, 'error');
+      } finally {
+        this.dnsPanel.dhcpSaving = false;
+      }
+    },
+
+    async runDnsTest() {
+      if (this.dnsPanel.testing) return;
+      this.dnsPanel.testing = true;
+      this.dnsPanel.testResult = null;
+      try {
+        const r = await api.post('/api/dns/test', {
+          domain: (this.dnsPanel.testDomain || 'www.baidu.com').trim(),
+          server: (this.dnsPanel.testServer || '').trim(),
+        });
+        this.dnsPanel.testResult = unwrap(r) || null;
+      } catch (e) {
+        this.dnsPanel.testResult = {
+          ok: false,
+          error: e.message || '解析测试请求失败',
+        };
+      } finally {
+        this.dnsPanel.testing = false;
+      }
+    },
+
+    // ── 端口敲门成功邮件通知 ─────────────────────────────────────
+    async loadKnockNotify() {
+      if (this.knockNotify.loading) return;
+      this.knockNotify.loading = true;
+      this.knockNotify.error = '';
+      try {
+        const r = await api.get('/api/knock-notify/config');
+        const d = unwrap(r) || {};
+        this.knockNotify.enabled = !!d.enabled;
+        this.knockNotify.wan_only = d.wan_only !== false;
+        this.knockNotify.smtp_host = d.smtp_host || 'smtp.qq.com';
+        this.knockNotify.smtp_port = d.smtp_port || 465;
+        this.knockNotify.smtp_security = d.smtp_security || 'ssl';
+        this.knockNotify.smtp_user = d.smtp_user || '';
+        this.knockNotify.to_email = d.to_email || '';
+        this.knockNotify.cooldown_seconds = d.cooldown_seconds !== undefined ? d.cooldown_seconds : 60;
+        this.knockNotify.password_set = !!d.password_set;
+        this.knockNotify.smtp_password = '';
+        this.knockNotify.clear_password = false;
+        this.knockNotify.presets = d.presets || [];
+        this.knockNotify.runtime = d.runtime || null;
+        this.knockNotify.loaded = true;
+      } catch (e) {
+        this.knockNotify.error = e.message || '加载邮件通知配置失败';
+      } finally {
+        this.knockNotify.loading = false;
+      }
+    },
+
+    applySmtpPreset(preset) {
+      if (!preset) return;
+      this.knockNotify.smtp_host = preset.smtp_host || 'smtp.qq.com';
+      this.knockNotify.smtp_port = preset.smtp_port || 465;
+      this.knockNotify.smtp_security = preset.smtp_security || 'ssl';
+    },
+
+    async saveKnockNotify() {
+      if (this.knockNotify.saving) return;
+      this.knockNotify.saving = true;
+      this.knockNotify.error = '';
+      try {
+        const payload = {
+          enabled: !!this.knockNotify.enabled,
+          wan_only: !!this.knockNotify.wan_only,
+          smtp_host: (this.knockNotify.smtp_host || '').trim(),
+          smtp_port: Number(this.knockNotify.smtp_port || 465),
+          smtp_security: this.knockNotify.smtp_security || 'ssl',
+          smtp_user: (this.knockNotify.smtp_user || '').trim(),
+          to_email: (this.knockNotify.to_email || '').trim(),
+          cooldown_seconds: Number(this.knockNotify.cooldown_seconds || 0),
+          clear_password: !!this.knockNotify.clear_password,
+        };
+        if ((this.knockNotify.smtp_password || '').trim()) {
+          payload.smtp_password = this.knockNotify.smtp_password.trim();
+        }
+        const r = await api.post('/api/knock-notify/config', payload);
+        const d = unwrap(r) || {};
+        this.knockNotify.password_set = !!d.password_set;
+        this.knockNotify.smtp_password = '';
+        this.knockNotify.clear_password = false;
+        this.knockNotify.runtime = d.runtime || this.knockNotify.runtime;
+        this.showToast('敲门邮件通知配置已保存', 'success');
+      } catch (e) {
+        this.knockNotify.error = e.message || '保存邮件通知配置失败';
+        this.showToast(this.knockNotify.error, 'error');
+      } finally {
+        this.knockNotify.saving = false;
+      }
+    },
+
+    async testKnockNotify() {
+      if (this.knockNotify.testing) return;
+      this.knockNotify.testing = true;
+      this.knockNotify.testResult = null;
+      this.knockNotify.error = '';
+      try {
+        const payload = {
+          smtp_host: (this.knockNotify.smtp_host || '').trim(),
+          smtp_port: Number(this.knockNotify.smtp_port || 465),
+          smtp_security: this.knockNotify.smtp_security || 'ssl',
+          smtp_user: (this.knockNotify.smtp_user || '').trim(),
+          to_email: (this.knockNotify.to_email || '').trim(),
+        };
+        if ((this.knockNotify.smtp_password || '').trim()) {
+          payload.smtp_password = this.knockNotify.smtp_password.trim();
+        }
+        const r = await api.post('/api/knock-notify/test', payload);
+        const d = unwrap(r) || {};
+        this.knockNotify.testResult = {
+          ok: true,
+          message: '测试邮件已发送至 ' + (d.to || payload.smtp_user),
+        };
+        this.showToast(this.knockNotify.testResult.message, 'success');
+      } catch (e) {
+        this.knockNotify.testResult = {
+          ok: false,
+          message: e.message || '发送测试邮件失败',
+        };
+        this.showToast(this.knockNotify.testResult.message, 'error');
+      } finally {
+        this.knockNotify.testing = false;
       }
     },
 

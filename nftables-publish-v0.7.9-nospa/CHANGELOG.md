@@ -2,6 +2,76 @@
 
 所有重要更改均记录在此文件中。
 
+## [v0.20.0] - 2026-12-11
+
+**DNS 配置面板 + 端口敲门邮件通知：两个新模块落地，DHCPv6 546/547 收紧到各接口专用链。**
+
+本版新增两个独立模块（`backend/dns_config.py` / `backend/knock_notify.py`），
+不再往 1.6 万行的 `app.py` 里堆逻辑 —— 这是后续按领域拆分 app.py 的样板。
+
+---
+
+## 一、新功能
+
+### 1. 完整版 DNS 配置面板（`backend/dns_config.py`）
+
+四项能力，都写 `/etc/config/dhcp`：
+
+- **上游 DNS**：`wan` 模式跟随运营商，`custom` 模式写自定义上游（`noresolv=1`）；
+  **不误删**用户手写的域名条件转发（`/corp.lan/10.0.0.1` 这类）。
+- **本地域名解析**：增删本面板托管的解析（`nftweb_custom_domains` 标记）；
+  手工写在 UCI 里的 `list address` 一律不动，撞上了直接拒绝改。
+- **DHCP 下发 DNS（Option 6）**：留空即恢复默认下发路由器自身；
+  `dhcp.lan` 下其它 `dhcp_option`（如 `3,<gateway>`）全部保留。
+- **解析测试**：纯标准库 UDP DNS 查询，不调外部命令。
+
+写盘沿用 `dhcp_hosts.py` 的骨架：flock 写锁 → 写前备份 → uci 写入 → commit →
+语法校验 → 失败清 delta + 回滚 → 成功才重载 dnsmasq。
+
+### 2. 端口敲门成功邮件通知（`backend/knock_notify.py`）
+
+- 后台线程流式读 `logread -f`，捕获 `WAN-KNOCK4-SUCCEED` / `LAN-KNOCK4-SUCCEED`，
+  提取来源 IP、地址族（IPv4/IPv6）、方向（WAN/LAN）。
+- SMTP 授权码单独存 `/etc/nftables/smtp-secret`（0600），**绝不进 `config.json`**，
+  接口只回 `password_set: bool`，不回显明文。
+- 同 `(scope, src_ip)` 默认 60 秒冷却去重；异步有界队列发送，
+  超时/断网不阻塞面板与防火墙。
+- 纯标准库（`smtplib` + `ssl` + `EmailMessage`），默认适配 QQ 邮箱（16 位授权码）。
+
+### 3. DHCPv6 546/547 收紧（`backend/templates/nftables.conf`）
+
+放行从「全局宽放 546/547」改成**各接口专用链**：WAN 口只允许
+`fe80::/10 → UDP 546` 的响应（限速 15/minute），547 只在 LAN 口开放。
+
+> ⚠️ 规则由模板生成 —— **要面板点「应用」或下次部署带 `--apply` 才会上线**。
+
+## 二、修复
+
+### 访客列表测试的时间戳写死了日期（`tests/test_visitor_whitelist.py`）
+
+样例日志写死 `2026-11-17`，而接口按时间窗过滤 ⇒ 过了 7 天上限后这些记录
+再也捞不回来 ⇒ 13 条断言连锁变红，全量回归永远红灯。
+
+改成**相对当前时间**生成时间戳：样例取 2 小时前（晚于默认 60 分钟窗口、
+早于 7 天上限），尾部截断那两条取近期（保证测的是截断，不是时间窗）。
+`.193` 真机实测：82/82 通过。
+
+## 三、新增验证脚本
+
+- `tests/sim_knock_notify_e2e.py` —— 假 logread + 假 SMTP，端到端跑敲门通知线程。
+- `tests/sim_dns_config_sandbox.py` —— 真机沙箱跑 `dns_config` 写盘路径：
+  强制 uci 走 `-c /tmp/dnssbx`，备份/锁进沙箱，不重载 dnsmasq、不碰真机配置。
+
+## 四、文档
+
+- 根 README 版本徽章 `v0.8.9` → `v0.20.0`（此前一直停在旧版本）。
+- 根 README 里的 `tests/run_e2e.sh` 更正为实际文件名 `tests/run-e2e.sh`。
+
+## 五、已知遗留
+
+- 面板口令是 PBKDF2 哈希存储，明文不可恢复；忘记口令只能重置。
+- DHCPv6 收紧与 DNS 防绕过 redirect 模式**尚未在真机生效**（等 `--apply`）。
+
 ## [v0.19.19] - 2026-11-12
 
 **系统信息页评审修复：两处会「悄悄改坏路由器」的缺陷，加上并发写保护。**

@@ -70,7 +70,7 @@ const ONLY_PAGE = (process.argv.find(a => a.startsWith('--page=')) || '').split(
 //   加元素（与 applyPreset / deleteFromList 同性质：改的是防火墙规则集）
 //   ⇒ 归破坏性档，默认档必须跳过。
 //   中文标签与英文动作名都写，理由同上面两条。
-const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist)/i;
+const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist|saveDnsUpstream|addCustomLocalDomain|deleteCustomLocalDomain|saveDhcpDns|saveKnockNotify)/i;
 
 // 基础设施级操作：会改网络/系统自身状态。
 //
@@ -108,7 +108,7 @@ const SESSION_PAT = /doLogout|退出登录/;
 const NAV_ITEMS = [
   ['network', '网络接口'], ['knock', '端口敲门'], ['ports', '端口转发'],
   ['trust', '信任IP'], ['logs', '日志开关'], ['syslog', '系统日志'],
-  ['foreign', '国外IP拦截'], ['dns-lan', 'DNS 局域网解析'], ['ddns', 'DDNS'],
+  ['foreign', '国外IP拦截'], ['dns-lan', 'DNS 设置'], ['ddns', 'DDNS'],
   ['firewall', '防火墙规则'], ['firewall-status', '防火墙状态'],
   ['lists', '名单管理'], ['reverse-proxy', '反代管理'], ['intro', '功能介绍'],
 ];

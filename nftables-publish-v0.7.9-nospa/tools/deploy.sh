@@ -983,6 +983,32 @@ phase_verify() {
         CHECK_FAILURES+=("dhcp_hosts.py 没到位（本地或设备上缺这个文件）")
     fi
 
+    local dns_mod_real dns_mod_md5_real dns_mod_md5_local
+    dns_mod_real="$APP_DIR/backend/dns_config.py"
+    dns_mod_md5_local="$(md5sum "$SRC/backend/dns_config.py" 2>/dev/null | cut -d' ' -f1 || true)"
+    dns_mod_md5_real="$(rssh "md5sum '$dns_mod_real' 2>/dev/null | cut -d' ' -f1" || true)"
+    if [ -n "$dns_mod_md5_local" ] && [ -n "$dns_mod_md5_real" ]; then
+        check_eq "设备上的 dns_config.py 与本地一致（DNS 配置模块确实到位）" \
+                 "$dns_mod_md5_local" "$dns_mod_md5_real"
+    else
+        err "取不到 dns_config.py 的 md5（本地或设备上缺这个文件）—— 新文件没 git add 就不会传过去"
+        FAILED_CHECKS=$((FAILED_CHECKS + 1))
+        CHECK_FAILURES+=("dns_config.py 没到位（本地或设备上缺这个文件）")
+    fi
+
+    local kn_mod_real kn_mod_md5_real kn_mod_md5_local
+    kn_mod_real="$APP_DIR/backend/knock_notify.py"
+    kn_mod_md5_local="$(md5sum "$SRC/backend/knock_notify.py" 2>/dev/null | cut -d' ' -f1 || true)"
+    kn_mod_md5_real="$(rssh "md5sum '$kn_mod_real' 2>/dev/null | cut -d' ' -f1" || true)"
+    if [ -n "$kn_mod_md5_local" ] && [ -n "$kn_mod_md5_real" ]; then
+        check_eq "设备上的 knock_notify.py 与本地一致（敲门邮件通知模块确实到位）" \
+                 "$kn_mod_md5_local" "$kn_mod_md5_real"
+    else
+        err "取不到 knock_notify.py 的 md5（本地或设备上缺这个文件）—— 新文件没 git add 就不会传过去"
+        FAILED_CHECKS=$((FAILED_CHECKS + 1))
+        CHECK_FAILURES+=("knock_notify.py 没到位（本地或设备上缺这个文件）")
+    fi
+
     # 全新安装的初始状态：还没设密码（第一次打开面板时设置）
     if [ "$MODE" = "fresh" ]; then
         # ⚠️ password_set 在**面板**的 /api/auth/status 里（backend/app.py:9539），

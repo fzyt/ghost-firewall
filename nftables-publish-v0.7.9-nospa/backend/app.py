@@ -5,6 +5,8 @@ from template_engine import (load_template, generate_rules, split_list_elem,
                              LIST_ELEM_MAX_TIMEOUT)
 import device_info
 import dhcp_hosts
+import dns_config
+import knock_notify
 
 # ======================= 认证配置 =======================
 AUTH_PASSWORD_FILE = os.environ.get(
@@ -1002,6 +1004,11 @@ DEFAULT_CONFIG = {
     "dns_lan_resolver_enabled": False,
     "dns_lan_servers": ["192.168.100.218"],
     "dns_lan_log": False,
+    # DNS 防绕过 / 透明劫持策略：off（关）| drop（拦截外部 53）| redirect（透明劫持 DNAT 53）
+    "dns_hijack_mode": "off",
+    "dns_hijack_target": "",
+    # 端口敲门成功邮件通知（授权码单独存 0600 文件，不写进 config.json）
+    "knock_notify": dict(knock_notify.DEFAULT_NOTIFY_CONFIG),
     # ── v0.8.0 新增：部署模式 + 认证网关 ──────────────────────────
     # 部署模式。openwrt = 路由器本机（fw4 被接管，默认）。
     # linux_gateway = 普通 Linux 主机，前面有主路由做端口映射。
@@ -2087,6 +2094,13 @@ def validate_config(cfg):
         if not _valid_ip(s):
             errs.append(f'dns_lan_servers 含非法 IP: {s!r}')
 
+    dh_mode = cfg.get('dns_hijack_mode')
+    if dh_mode is not None and dh_mode not in ('off', 'drop', 'redirect'):
+        errs.append(f'dns_hijack_mode 非法: {dh_mode!r}（只允许 off / drop / redirect）')
+    dh_target = str(cfg.get('dns_hijack_target') or '').strip()
+    if dh_target and not _valid_ip(dh_target, 4):
+        errs.append(f'dns_hijack_target 必须是合法 IPv4 地址: {dh_target!r}')
+
     rules = cfg.get('forward_rules')
     if rules is not None and not isinstance(rules, list):
         errs.append('forward_rules 必须是数组')
@@ -2965,6 +2979,70 @@ def config_to_variables(config):
         variables["DNS_LAN_BLOCK"] = "\n\n".join(rules)
     else:
         variables["DNS_LAN_BLOCK"] = ""
+
+    # DNS 防绕过 / 透明劫持规则（off / drop / redirect）
+    hijack_mode = config.get("dns_hijack_mode", "off")
+    hijack_target = _safe_ip(config.get("dns_hijack_target"), 4, "")
+    hijack_fwd_lines = []
+    hijack_nat_lines = []
+    if hijack_mode == "drop":
+        hijack_fwd_lines.append("        # DNS 防绕过（拦截模式）：禁止 LAN 直连外部 53 端口")
+        hijack_fwd_lines.append(
+            "        iifname $LAN_IF oifname $WAN_IF meta nfproto ipv4 udp dport 53 "
+            "ip daddr != $ROUTER_IP4 drop comment \"DNS-HIJACK-DROP-UDP4\""
+        )
+        hijack_fwd_lines.append(
+            "        iifname $LAN_IF oifname $WAN_IF meta nfproto ipv4 tcp dport 53 "
+            "ip daddr != $ROUTER_IP4 drop comment \"DNS-HIJACK-DROP-TCP4\""
+        )
+        if router_ip6:
+            hijack_fwd_lines.append(
+                f"        iifname $LAN_IF oifname $WAN_IF meta nfproto ipv6 udp dport 53 "
+                f"ip6 daddr != {router_ip6} drop comment \"DNS-HIJACK-DROP-UDP6\""
+            )
+            hijack_fwd_lines.append(
+                f"        iifname $LAN_IF oifname $WAN_IF meta nfproto ipv6 tcp dport 53 "
+                f"ip6 daddr != {router_ip6} drop comment \"DNS-HIJACK-DROP-TCP6\""
+            )
+    elif hijack_mode == "redirect":
+        router_ip4_val = variables.get("ROUTER_IP4", "")
+        if hijack_target and hijack_target != router_ip4_val:
+            # 劫持到指定内网 DNS（如 AdGuardHome）：必须排除 ip saddr != target 防死循环
+            hijack_nat_lines.append(
+                f"        # DNS 透明劫持 → 内网 DNS {hijack_target}（排除源地址自身防回环）"
+            )
+            hijack_nat_lines.append(
+                f"        iifname $LAN_IF ip saddr != {hijack_target} ip daddr != {hijack_target} "
+                f"udp dport 53 dnat to {hijack_target}:53 comment \"DNS-HIJACK-DNAT-UDP\""
+            )
+            hijack_nat_lines.append(
+                f"        iifname $LAN_IF ip saddr != {hijack_target} ip daddr != {hijack_target} "
+                f"tcp dport 53 dnat to {hijack_target}:53 comment \"DNS-HIJACK-DNAT-TCP\""
+            )
+            hijack_fwd_lines.append(
+                f"        # DNS 透明劫持放行：LAN → 内网目标 DNS {hijack_target}"
+            )
+            hijack_fwd_lines.append(
+                f"        iifname $LAN_IF oifname $LAN_IF ip daddr {hijack_target} udp dport 53 "
+                f"accept comment \"DNS-HIJACK-FWD-UDP\""
+            )
+            hijack_fwd_lines.append(
+                f"        iifname $LAN_IF oifname $LAN_IF ip daddr {hijack_target} tcp dport 53 "
+                f"accept comment \"DNS-HIJACK-FWD-TCP\""
+            )
+        else:
+            # 劫持到路由器自身 dnsmasq
+            hijack_nat_lines.append("        # DNS 透明劫持 → 路由器自身 DNS")
+            hijack_nat_lines.append(
+                "        iifname $LAN_IF ip daddr != $ROUTER_IP4 udp dport 53 "
+                "dnat to $ROUTER_IP4:53 comment \"DNS-HIJACK-DNAT-UDP\""
+            )
+            hijack_nat_lines.append(
+                "        iifname $LAN_IF ip daddr != $ROUTER_IP4 tcp dport 53 "
+                "dnat to $ROUTER_IP4:53 comment \"DNS-HIJACK-DNAT-TCP\""
+            )
+    variables["DNS_HIJACK_FWD_BLOCK"] = "\n".join(hijack_fwd_lines)
+    variables["DNS_HIJACK_NAT_BLOCK"] = "\n".join(hijack_nat_lines)
 
     return variables
 
@@ -15952,6 +16030,248 @@ def system_dhcp_hosts_delete(section):
     return jsonify({'success': True, 'data': result})
 
 
+# ── DNS 综合配置接口（上游 DNS / 本地解析 / DHCP Option 6 / 解析测试）──────
+# 实现拆在 backend/dns_config.py，复用 dhcp_hosts.py 的写锁+备份+回滚骨架。
+
+
+@app.route('/api/dns/config', methods=['GET'])
+def api_dns_config():
+    """读取路由器 DNS 配置总览（上游、WAN 自动、本地解析、DHCP Option 6、预设）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    try:
+        data = dns_config.get_dns_config()
+    except Exception as e:
+        print(f'[ERROR] 读取 DNS 配置失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_READ_FAILED',
+            'message': '读取 DNS 配置失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/dns/upstream', methods=['POST'])
+def api_dns_upstream():
+    """保存上游 DNS 配置（wan 或 custom 模式）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({
+            'success': False,
+            'code': 'BAD_REQUEST',
+            'message': '请求体必须是 JSON 对象（含 mode / servers 字段）',
+        }), 400
+    mode = body.get('mode', 'wan')
+    servers = body.get('servers', [])
+    try:
+        result = dns_config.set_upstream_dns(mode, servers)
+    except dhcp_hosts.DhcpWriteError as e:
+        print(f'[ERROR] 保存上游 DNS 失败: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_WRITE_FAILED',
+            'message': str(e),
+            'rolled_back': e.rolled_back,
+        }), 400
+    except Exception as e:
+        print(f'[ERROR] 保存上游 DNS 异常: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_WRITE_FAILED',
+            'message': '保存上游 DNS 失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': result})
+
+
+@app.route('/api/dns/local-domains', methods=['POST'])
+def api_dns_local_domains_add():
+    """新增或更新一条本面板托管的自定义本地解析。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({
+            'success': False,
+            'code': 'BAD_REQUEST',
+            'message': '请求体必须是 JSON 对象（含 domain / ip 字段）',
+        }), 400
+    domain = body.get('domain', '')
+    ip = body.get('ip', '')
+    try:
+        result = dns_config.add_custom_local_domain(domain, ip)
+    except dhcp_hosts.DhcpWriteError as e:
+        print(f'[ERROR] 新增本地解析失败: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_WRITE_FAILED',
+            'message': str(e),
+            'rolled_back': e.rolled_back,
+        }), 400
+    except Exception as e:
+        print(f'[ERROR] 新增本地解析异常: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_WRITE_FAILED',
+            'message': '新增本地解析失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': result})
+
+
+@app.route('/api/dns/local-domains/<path:domain>', methods=['DELETE'])
+def api_dns_local_domains_delete(domain):
+    """删除一条本面板托管的自定义本地解析。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    try:
+        result = dns_config.delete_custom_local_domain(domain)
+    except dhcp_hosts.DhcpWriteError as e:
+        print(f'[ERROR] 删除本地解析失败: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_WRITE_FAILED',
+            'message': str(e),
+            'rolled_back': e.rolled_back,
+        }), 400
+    except Exception as e:
+        print(f'[ERROR] 删除本地解析异常: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_WRITE_FAILED',
+            'message': '删除本地解析失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': result})
+
+
+@app.route('/api/dns/dhcp-dns', methods=['POST'])
+def api_dns_dhcp_dns():
+    """设置 LAN DHCP 下发给客户端的 DNS（Option 6）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({
+            'success': False,
+            'code': 'BAD_REQUEST',
+            'message': '请求体必须是 JSON 对象（含 servers 字段）',
+        }), 400
+    servers = body.get('servers', [])
+    try:
+        result = dns_config.set_dhcp_dns(servers)
+    except dhcp_hosts.DhcpWriteError as e:
+        print(f'[ERROR] 保存 DHCP DNS 失败: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_WRITE_FAILED',
+            'message': str(e),
+            'rolled_back': e.rolled_back,
+        }), 400
+    except Exception as e:
+        print(f'[ERROR] 保存 DHCP DNS 异常: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'DNS_WRITE_FAILED',
+            'message': '保存 DHCP DNS 失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': result})
+
+
+@app.route('/api/dns/test', methods=['POST'])
+def api_dns_test():
+    """测试 DNS 解析连通性与响应耗时。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        body = {}
+    domain = body.get('domain') or 'www.baidu.com'
+    server = body.get('server') or ''
+    result = dns_config.test_dns_resolution(domain=domain, server=server)
+    return jsonify({'success': True, 'data': result})
+
+
+# ── 端口敲门成功邮件通知接口（实现在 backend/knock_notify.py）──────────
+
+
+@app.route('/api/knock-notify/config', methods=['GET'])
+def api_knock_notify_get():
+    """读取敲门成功邮件通知配置（脱敏，绝不返回授权码明文）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    try:
+        cfg = load_config()
+        data = knock_notify.get_notify_view(cfg)
+    except Exception as e:
+        print(f'[ERROR] 读取敲门邮件通知配置失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'KNOCK_NOTIFY_READ_FAILED',
+            'message': '读取邮件通知配置失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/knock-notify/config', methods=['POST'])
+def api_knock_notify_save():
+    """保存敲门成功邮件通知配置（授权码写独立 0600 文件，其余写 config.json）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({
+            'success': False,
+            'code': 'BAD_REQUEST',
+            'message': '请求体必须是 JSON 对象',
+        }), 400
+    try:
+        cfg = load_config()
+        clean = knock_notify.save_notify_payload(cfg, body)
+        cfg['knock_notify'] = clean
+        save_config(cfg)
+        view = knock_notify.get_notify_view(cfg)
+    except knock_notify.KnockNotifyError as e:
+        return jsonify({
+            'success': False,
+            'code': 'KNOCK_NOTIFY_INVALID',
+            'message': str(e),
+        }), 400
+    except Exception as e:
+        print(f'[ERROR] 保存敲门邮件通知配置失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'KNOCK_NOTIFY_SAVE_FAILED',
+            'message': '保存邮件通知配置失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': view})
+
+
+@app.route('/api/knock-notify/test', methods=['POST'])
+def api_knock_notify_test():
+    """发送一封测试邮件，验证 SMTP 服务器与授权码是否可用。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    override = body if isinstance(body, dict) else None
+    try:
+        cfg = load_config()
+        res = knock_notify.send_test_email(cfg, override=override)
+    except knock_notify.KnockNotifyError as e:
+        return jsonify({
+            'success': False,
+            'code': 'KNOCK_NOTIFY_TEST_FAILED',
+            'message': str(e),
+        }), 400
+    except Exception as e:
+        print(f'[ERROR] 发送测试邮件异常: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'KNOCK_NOTIFY_TEST_FAILED',
+            'message': '发送测试邮件失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': res})
+
+
 @app.route('/api/rules/health', methods=['GET'])
 def rules_health():
     """返回当前 nftables ruleset 健康状态（前端可查询/展示）
@@ -16212,6 +16532,11 @@ def _start_servers():
     print(f" * 绑定来源      : {_bind_source}", flush=True)
     print(f" * 访问范围      : 仅 LAN（公网入口由独立网关端口承担，见 gateway_port 配置）", flush=True)
     print(f" * Cookie Secure : True（仅 HTTPS 传输，防 cookie 窃取）", flush=True)
+
+    try:
+        knock_notify.start_watcher(load_config)
+    except Exception as e:
+        print(f'[WARN] 启动敲门邮件监听线程失败（不影响面板）: {type(e).__name__}: {e}', flush=True)
 
     try:
         https_server.serve_forever()

@@ -7,7 +7,7 @@
 [![OpenWrt](https://img.shields.io/badge/OpenWrt-24.10%20%7C%2025.x-00c875.svg)](https://openwrt.org/)
 [![Python](https://img.shields.io/badge/python-3.x-3776ab.svg)](https://www.python.org/)
 [![Frontend](https://img.shields.io/badge/frontend-Alpine.js%20%2B%20Tailwind-2b8a76.svg)](./nftables-publish-v0.7.9-nospa/frontend/assets/alpine.js)
-[![Version](https://img.shields.io/badge/version-v0.8.9-orange.svg)](./nftables-publish-v0.7.9-nospa/VERSION)
+[![Version](https://img.shields.io/badge/version-v0.20.0-orange.svg)](./nftables-publish-v0.7.9-nospa/VERSION)
 
 Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路由器上的轻量防火墙控制台。
 它把 nftables 规则的日常操作搬到一个自签证书的 HTTPS 面板里，同时把「把内网服务暴露到公网」
@@ -184,10 +184,10 @@ cd nftables-publish-v0.7.9-nospa
 bash tests/run_all.sh
 
 # 真浏览器 e2e（playwright-core + Chromium，装在仓库外）
-bash tests/run_e2e.sh setup     # 装浏览器
-bash tests/run_e2e.sh probe     # 14 页逐页枚举
-bash tests/run_e2e.sh click     # 逐个点击，捕获 JS 异常与 4xx/5xx
-bash tests/run_e2e.sh portal    # 认证门户全链路
+bash tests/run-e2e.sh setup     # 装浏览器
+bash tests/run-e2e.sh probe     # 14 页逐页枚举
+bash tests/run-e2e.sh click     # 逐个点击，捕获 JS 异常与 4xx/5xx
+bash tests/run-e2e.sh portal    # 认证门户全链路
 ```
 
 点击权限分三档，**默认只点无副作用的按钮**：`--destructive` 才点删除 / 清空 / 应用规则；

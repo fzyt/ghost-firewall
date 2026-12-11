@@ -229,6 +229,17 @@ EXPECT = {
     #   才能把它归到破坏性档（中文「保存」太泛，加进正则会误伤普通保存按钮）。
     'saveDhcpHost':       ('des', '保存'),
     'deleteDhcpHost':     ('des', '删除'),
+    'saveDnsUpstream':    ('des', '保存上游 DNS'),
+    'addCustomLocalDomain': ('des', '添加本地解析'),
+    'deleteCustomLocalDomain': ('des', '删除'),
+    'saveDhcpDns':        ('des', '保存 DHCP 下发 DNS'),
+    'loadDnsConfig':      ('normal', '刷新状态'),
+    'applyDnsPreset':     ('normal', '阿里 DNS'),
+    'runDnsTest':         ('normal', '测试解析'),
+    'saveKnockNotify':    ('des', '保存邮件通知配置'),
+    'loadKnockNotify':    ('normal', '刷新状态'),
+    'applySmtpPreset':    ('normal', 'QQ 邮箱'),
+    'testKnockNotify':    ('normal', '发送测试邮件'),
     # 只读与开窗 ⇒ 普通档
     'loadPublicIp':       ('normal', '查询'),
     'openDhcpHostForm':   ('normal', '新增静态绑定'),
