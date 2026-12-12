@@ -102,7 +102,7 @@ PUBLIC_DNS = ('114.114.114.114', '223.5.5.5',
                '2400:3200::1', '2400:3200:baba::1')
 
 
-def build(resolver_enabled, router_ip6=ROUTER_IP6):
+def build(resolver_enabled, router_ip6=ROUTER_IP6, hijack_mode='off', hijack_target=''):
     """按配置生成一份规则，返回**去注释后**的有效规则文本。"""
     cfg = dict(panel.DEFAULT_CONFIG)
     cfg.update({
@@ -111,6 +111,8 @@ def build(resolver_enabled, router_ip6=ROUTER_IP6):
         'router_ip6': router_ip6,
         'dns_lan_resolver_enabled': resolver_enabled,
         'dns_lan_servers': ['192.168.100.218'],
+        'dns_hijack_mode': hijack_mode,
+        'dns_hijack_target': hijack_target,
         'reverse_proxy': {'rules': []},
     })
     return strip_comments(panel.build_rules(cfg))
@@ -184,16 +186,52 @@ for dns in PUBLIC_DNS:
 # ── ④ 收紧本身没被顺手删掉 ────────────────────────────────────────
 # 规则里写的是 nft 变量 $ROUTER_IP4（真值由上面的 define 解析），
 # 所以这里断言的也是变量形式。
-check('开关打开时仍在拒绝「指向非路由器 DNS」',
-      'ip daddr != $ROUTER_IP4 drop' in r_on)
-check('开关打开时不再有无条件的 LAN→WAN 放行',
-      'iifname $LAN_IF oifname $WAN_IF accept' not in r_on)
+# ⚠️ 2026-12-12：DNS 防绕过改由 dns_hijack_mode 驱动（off/drop/redirect）。
+#    「DNS 局域网解析」开关只管 LAN→LAN 放行，**不再掐死 LAN→WAN 出网** ——
+#    原来掐死的结果是：forward 链末尾的兜底 drop 把所有 LAN→WAN 流量全丢了
+#    ⇒ 内网直接断网（netns 模拟实测：LAN→WAN TCP 80 超时，规则里却没有任何
+#    一条要拦它）。
+check('开关打开时 LAN→WAN 仍然放行（内网不能因此断网）',
+      'iifname $LAN_IF oifname $WAN_IF accept' in r_on)
 
 # ── ⑤ 开关关闭时行为不变（不擅自改变用户意图）──────────────────────
 check('开关关闭时保持原有的无条件 LAN→WAN 放行',
       'iifname $LAN_IF oifname $WAN_IF accept' in r_off)
 for dns in PUBLIC_DNS:
     check(f'开关关闭时规则里也不出现公共 DNS {dns}', dns not in r_off)
+
+# ── ⑤2 防绕过由 dns_hijack_mode 驱动，且必须排在放行之前 ───────────
+# 顺序错了就白搭：放行在前 ⇒ 后面的 DNS drop 永远走不到
+# （这正是第四批当初要修的「永远为真的 accept 把限制吃掉」的坑）。
+r_drop = build(True, hijack_mode='drop')
+# ⚠️ UDP 和 TCP 两条都要查：只查其中一条的话，
+#    把另一条改成 accept（等价于放行）测试仍然会绿 ⇒ 变异漏过。
+check('drop 模式拒绝 LAN 直连公网 DNS（IPv4 UDP+TCP）',
+      'udp dport 53 ip daddr != $ROUTER_IP4 drop' in r_drop
+      and 'tcp dport 53 ip daddr != $ROUTER_IP4 drop' in r_drop)
+check('drop 模式拒绝 LAN 直连公网 DNS（IPv6 UDP+TCP）',
+      'udp dport 53 ip6 daddr != %s drop' % ROUTER_IP6 in r_drop
+      and 'tcp dport 53 ip6 daddr != %s drop' % ROUTER_IP6 in r_drop)
+check('drop 模式下 LAN→WAN 仍然放行其余流量',
+      'iifname $LAN_IF oifname $WAN_IF accept' in r_drop)
+
+
+def pos(text, needle):
+    i = text.find(needle)
+    return i if i >= 0 else -1
+
+
+_drop_at = pos(r_drop, 'ip daddr != $ROUTER_IP4 drop')
+_acc_at = pos(r_drop, 'iifname $LAN_IF oifname $WAN_IF accept')
+check('DNS 限制规则排在 LAN→WAN 放行之前（顺序不能反）',
+      _drop_at >= 0 and _acc_at >= 0 and _drop_at < _acc_at,
+      f'drop@{_drop_at} accept@{_acc_at}')
+
+r_redir = build(True, hijack_mode='redirect', hijack_target='192.168.100.218')
+check('redirect 模式生成 DNS 劫持的 DNAT 规则',
+      'dnat to 192.168.100.218:53' in r_redir)
+check('redirect 模式下 LAN→WAN 仍然放行其余流量',
+      'iifname $LAN_IF oifname $WAN_IF accept' in r_redir)
 
 # ── ⑥ router_ip6 为空时不生成 IPv6 DNS 块 ─────────────────────────
 r_nov6 = build(True, router_ip6='')

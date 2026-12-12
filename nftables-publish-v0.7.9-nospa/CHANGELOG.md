@@ -47,6 +47,21 @@
 
 ## 二、修复
 
+### DNS 递归开关导致内网断网（`backend/template_engine.py`）
+
+「DNS 局域网解析」开关（`dns_lan_resolver_enabled`）打开时，LAN→WAN 的
+普通放行**不生成**，只留一条 IPv4 DNS drop；而 forward 链末尾还有
+`meta nfproto ipv4/ipv6 drop` 兜底 ⇒ **所有** LAN→WAN 流量全被丢
+⇒ 内网直接断网。
+
+真机复现：三个 netns（lan / rtr / wan）真实加载渲染出的规则集，
+LAN→WAN TCP 80 超时，而规则里没有任何一条要拦它。
+
+修法：LAN→WAN 的普通放行改为**无条件**；DNS 防绕过回归正主
+`dns_hijack_mode`（off/drop/redirect），它的规则排在放行之前
+（IPv4/IPv6、UDP/TCP 都管）。同步更新两处锁旧行为的断言，
+新增「限制必须在放行之前」的顺序判据 + 两条变异。
+
 ### 访客列表测试的时间戳写死了日期（`tests/test_visitor_whitelist.py`）
 
 样例日志写死 `2026-11-17`，而接口按时间窗过滤 ⇒ 过了 7 天上限后这些记录

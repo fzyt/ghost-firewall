@@ -671,13 +671,27 @@ blk_off = fwd_block(r_off)
 blk_on_code = [l.strip() for l in blk_on.split('\n') if l.strip() and not l.strip().startswith('#')]
 blk_off_code = [l.strip() for l in blk_off.split('\n') if l.strip() and not l.strip().startswith('#')]
 UNCOND = 'iifname $LAN_IF oifname $WAN_IF accept'
-check('开启 DNS 递归时不再放行无条件 LAN→WAN',
-      not any(l == UNCOND for l in blk_on_code),
+# ⚠️ 2026-12-12：DNS 防绕过改由 dns_hijack_mode 驱动（off/drop/redirect）。
+#    「DNS 递归」开关只管 LAN→LAN 放行，**不再掐死 LAN→WAN 出网** ——
+#    原来掐死的后果是：forward 链末尾的兜底 drop 把所有 LAN→WAN 流量全丢了
+#    ⇒ 内网直接断网（netns 模拟实测：LAN→WAN TCP 80 超时，规则里却没有任何
+#    一条要拦它）。
+check('开启 DNS 递归时 LAN→WAN 仍然放行（内网不能因此断网）',
+      any(l == UNCOND for l in blk_on_code),
       str([l[:70] for l in blk_on_code if 'WAN_IF' in l]))
-check('开启时改为拒绝指向非路由器 DNS',
-      'daddr != $ROUTER_IP4 drop' in blk_on)
+check('开启时不再由 DNS 递归开关塞进公网 DNS 拦截（改由 dns_hijack_mode 驱动）',
+      'daddr != $ROUTER_IP4 drop' not in blk_on)
 check('关闭时保持原有放行行为（不擅自改变用户意图）',
       UNCOND in blk_off_code)
+
+# 防绕过模式（dns_hijack_mode=drop）：拦截规则必须排在放行之前，
+# 否则放行先把流量吃掉，拦截就是空规则。
+r_drop = app.build_rules({**base_cfg(), 'dns_hijack_mode': 'drop'})
+check('drop 模式把公网 DNS 直连拦在 LAN→WAN 放行之前',
+      'daddr != $ROUTER_IP4 drop' in r_drop
+      and r_drop.index('daddr != $ROUTER_IP4 drop') < r_drop.index(UNCOND),
+      'drop@%d accept@%d' % (r_drop.find('daddr != $ROUTER_IP4 drop'),
+                             r_drop.find(UNCOND)))
 check('LAN_WAN_GENERAL 占位符无残留', '__LAN_WAN_GENERAL__' not in r_on)
 
 # ─────────────────────────────────────────────────────────────

@@ -97,13 +97,17 @@ MUTANTS = [
      '        variables["IPV6_LAN_WAN_DNS_BLOCK"] = ""'),
 
     # ── ④ 收紧规则本身失效 ─────────────────────────────────────────
-    ('eng', '收紧规则被改成只 drop 路由器自己（等于不收紧）',
-     'ip daddr != $ROUTER_IP4 drop',
-     'ip daddr { $ROUTER_IP4 } drop'),
+    ('app', '收紧规则被改成只 drop 路由器自己（等于不收紧）',
+     'ip daddr != $ROUTER_IP4 drop comment \\"DNS-HIJACK-DROP-UDP4\\"',
+     'ip daddr { $ROUTER_IP4 } drop comment \\"DNS-HIJACK-DROP-UDP4\\"'),
 
-    ('eng', '递归解析开关的判断失效（开关形同虚设）',
-     "if variables.get('DNS_LAN_RESOLVER_ENABLED') == 'true':",
-     'if False:'),
+    ('eng', 'LAN→WAN 的普通放行被删掉（内网会断网）',
+     "general = '        # 允许其他所有LAN→WAN\\n        iifname $LAN_IF oifname $WAN_IF accept'",
+     "general = ''"),
+
+    ('app', 'drop 模式的 IPv6 公网 DNS 拦截被改成放行',
+     'ip6 daddr != {router_ip6} drop comment \\"DNS-HIJACK-DROP-UDP6\\"',
+     'ip6 daddr != {router_ip6} accept comment \\"DNS-HIJACK-DROP-UDP6\\"'),
 
     # ── ⑤ 内网解析被误改成出网方向（用户关心的「不影响内网解析」）──────
     # 锚点刻意只取「不含反斜杠」的那一段：这一行的结尾带 \\\n（续行+换行），

@@ -333,14 +333,18 @@ def generate_rules(variables, log_switches, list_elements=None):
     # 现在：dns_lan_resolver_enabled 打开时，本机做 DNS 递归解析，
     # 只放行「指向路由器自己」的 DNS，不放行直连公网 DNS；
     # 关闭时才放行普通 LAN→WAN（保持原有默认行为，不擅自改变用户意图）。
-    if variables.get('DNS_LAN_RESOLVER_ENABLED') == 'true':
-        # 递归解析时内网应当只跟路由器说话，指向外部 DNS 的请求一律不放行
-        general = '        # DNS 递归解析已启用：LAN→WAN 只允许访问路由器自身 DNS\n' \
-                  '        # （公网 DNS 直连被拒，防止绕过本机解析与日志）\n' \
-                  '        iifname $LAN_IF oifname $WAN_IF meta nfproto ipv4 udp dport 53 \\\n' \
-                  '            ip daddr != $ROUTER_IP4 drop'
-    else:
-        general = '        # 允许其他所有LAN→WAN\n        iifname $LAN_IF oifname $WAN_IF accept'
+    # ⚠️ 这里**无条件**放行普通 LAN→WAN 流量（2026-12-12 修）。
+    #
+    #    原来按 DNS_LAN_RESOLVER_ENABLED 分支：开关打开时**不生成**这条 accept，
+    #    只留一条 IPv4 DNS drop。但 forward 链末尾还有 `meta nfproto ipv4/ipv6 drop`
+    #    兜底 ⇒ **所有** LAN→WAN 流量全被丢 ⇒ 内网直接断网。
+    #    （.193 现网 dns_lan_resolver_enabled=true，一旦下发新规则集就会中招；
+    #    netns 模拟实测：LAN→WAN TCP 80 超时，而规则里没有任何一条要拦它。）
+    #
+    #    DNS 防绕过不该由这个开关管 —— 它由 dns_hijack_mode（off/drop/redirect）
+    #    驱动，规则在 DNS_HIJACK_FWD_BLOCK 里生成（IPv4 + IPv6 都管），
+    #    且位置就在本条 accept **之前** ⇒ 限制先判、放行后判，两者不打架。
+    general = '        # 允许其他所有LAN→WAN\n        iifname $LAN_IF oifname $WAN_IF accept'
     template = template.replace('# LAN_WAN_GENERAL_BLOCK\n', '')
     template = template.replace('# LAN_WAN_GENERAL_BLOCK', '')
     template = template.replace('__LAN_WAN_GENERAL__', general)
