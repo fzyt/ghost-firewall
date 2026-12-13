@@ -36,9 +36,8 @@ TARGET = {'app': APP, 'setup': SETUP}
 # 整块删除校验时用 —— 从 if 到 fi 的完整文本
 _VERIFY_BLOCK = r'''        if [ -n "$sum_url" ]; then
             info "校验安装包 sha256 ..."
-            if ! curl --connect-timeout 30 --max-time 60 --retry 2 \
-                 -fsSL -o "${tmp_dir}/sha256sums.txt" "$sum_url" 2>/dev/null; then
-                rm -rf "$tmp_dir"
+            if ! fetch_url "$sum_url" "${dest}/sha256sums.txt" 60; then
+                rm -rf "$dest"
                 error "取不到 sha256 清单，无法校验安装包"
                 error "清单 URL: ${sum_url}"
                 error "该版本可能没有发布带校验的安装包"
@@ -46,10 +45,10 @@ _VERIFY_BLOCK = r'''        if [ -n "$sum_url" ]; then
                 die "拒绝安装未经校验的安装包"
             fi
             local expect actual
-            expect="$(awk '$2 ~ /\.tar\.gz$/ {print $1; exit}' "${tmp_dir}/sha256sums.txt" | tr -d '\r')"
-            actual="$(sha256_of "${tmp_dir}/archive.tar.gz")"
+            expect="$(awk '$2 ~ /\.tar\.gz$/ {print $1; exit}' "${dest}/sha256sums.txt" | tr -d '\r')"
+            actual="$(sha256_of "$archive")"
             if [ -z "$expect" ] || [ "$expect" != "$actual" ]; then
-                rm -rf "$tmp_dir"
+                rm -rf "$dest"
                 error "sha256 校验失败，拒绝安装"
                 error "期望: ${expect:-<清单里没有 .tar.gz 条目>}"
                 error "实际: ${actual}"
@@ -112,7 +111,7 @@ MUTANTS = [
      r'''            if [ -z "$expect" ] || [ "$expect" = "$actual" ]; then'''),
 
     ('setup', '校验失败不中止（改成警告后继续装）',
-     r'''                rm -rf "$tmp_dir"
+     r'''                rm -rf "$dest"
                 error "sha256 校验失败，拒绝安装"
                 error "期望: ${expect:-<清单里没有 .tar.gz 条目>}"
                 error "实际: ${actual}"

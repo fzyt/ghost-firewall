@@ -208,6 +208,9 @@ case "$url" in
   *.tar.gz)
       cp "$FAKE_CURL_TARBALL" "$out"
       ;;
+  *codeload.github.com*|*/archive/refs/*)
+      cp "$FAKE_CURL_TARBALL" "$out"
+      ;;
   *)
       echo "curl: (37) Couldn't open file $url" >&2
       exit 37

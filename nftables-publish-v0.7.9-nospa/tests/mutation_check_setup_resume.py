@@ -240,7 +240,7 @@ MUTATIONS = [
        '        else\n            warn "跳过项目部署（目标目录 ${INSTALL_DIR} 已存在且非空，非交互模式）"\n            return\n        fi')]),
 
     ('M29 部署后不记录版本（下次判不出"要不要重装"）',
-     [('        if [ -f "${ARG_LOCAL}/VERSION" ]; then\n            cp "${ARG_LOCAL}/VERSION" "${INSTALL_DIR}/VERSION"\n        else\n            printf \'%s\\n\' "$VERSION" > "${INSTALL_DIR}/VERSION"\n        fi',
+     [('        # 绝不用 unknown 覆盖真实版本号。\n        if [ ! -f "${INSTALL_DIR}/VERSION" ] && [ "$VERSION" != "unknown" ]; then\n            printf \'%s\\n\' "$VERSION" > "${INSTALL_DIR}/VERSION"\n        fi',
        '        :')]),
 
     ('M30 curl 排到 nginx-full 后面（下载器自愈时 curl 还没装上）',

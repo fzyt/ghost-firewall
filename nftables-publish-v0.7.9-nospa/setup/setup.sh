@@ -909,6 +909,14 @@ on_exit() {
         error "安装意外中断（退出码 ${rc}）。"
         print_retry_hint
     fi
+    # 自举临时目录：只删本脚本建的 /tmp/nftweb-bootstrap.*。
+    # 注意：自举那一步是 exec 换进程，外层的 EXIT trap 不会触发 ——
+    #   靠这个环境变量把清理责任交给内层脚本的 on_exit。
+    if [ -n "${_NFTWEB_BOOTSTRAP_TMP:-}" ]; then
+        case "$_NFTWEB_BOOTSTRAP_TMP" in
+            /tmp/nftweb-bootstrap.*) rm -rf "$_NFTWEB_BOOTSTRAP_TMP" ;;
+        esac
+    fi
 }
 trap 'on_exit $?' EXIT
 
@@ -1010,7 +1018,9 @@ stage_deploy_done() {
     #   · 只比"源里有的文件"：安装目录里可能多出运行时产物
     #     （__pycache__/*.pyc），那些不算进来，否则永远判成"没装"。
     if [ -n "$ARG_LOCAL" ]; then
-        deploy_tree_matches "$ARG_LOCAL" "$INSTALL_DIR" || return 1
+        local src_root
+        src_root="$(locate_project_root "$ARG_LOCAL")" || return 1
+        deploy_tree_matches "$src_root" "$INSTALL_DIR" || return 1
     fi
     return 0
 }
@@ -2107,6 +2117,192 @@ restart_panel_service() {
     return 0
 }
 
+# ============================================================
+# 远程下载 / 自举 / 精简拷贝
+# ============================================================
+
+# 公共下载助手：curl 优先，其次 uclient-fetch / wget。
+#
+# 为什么不用 GNU wget 的专属参数（--timeout / --tries / --retry-connrefused）：
+#   OpenWrt 的 wget 就是 busybox uclient-fetch，GNU 参数它一个都不认，
+#   传过去会直接报错退出（实测 uclient-fetch: unrecognized option）。
+#   -q -T -O 三家都认 ⇒ 只用这三个。
+#
+# GH_PROXY：非空且目标是 https:// 时拼前缀（去掉前缀末尾多余的斜杠）。
+fetch_url() {
+    local url="$1" out="$2" timeout_sec="${3:-300}"
+    if [ -n "${GH_PROXY:-}" ]; then
+        case "$url" in
+            https://*) url="${GH_PROXY%/}/${url}" ;;
+        esac
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        curl --connect-timeout 30 --max-time "$timeout_sec" --retry 2 --retry-delay 3 \
+             -fsSL -o "$out" "$url"
+    elif command -v uclient-fetch >/dev/null 2>&1; then
+        uclient-fetch -q -T "$timeout_sec" -O "$out" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T "$timeout_sec" -O "$out" "$url"
+    else
+        error "系统里既没有 curl 也没有 wget/uclient-fetch，无法下载"
+        return 1
+    fi
+}
+
+# 主源失败再试备用源（github.com 主站在国产网络经常超时，codeload 直连很快）。
+fetch_with_fallback() {
+    local url="$1" alt_url="$2" out="$3" timeout_sec="${4:-300}"
+    if fetch_url "$url" "$out" "$timeout_sec"; then
+        return 0
+    fi
+    warn "主下载源失败，换备用源: ${alt_url}"
+    fetch_url "$alt_url" "$out" "$timeout_sec"
+}
+
+# 下载项目包并解到 dest 目录（tag 模式按 release 的 sha256 清单校验，fail-closed）。
+#
+# 下载失败返回非 0；校验不过直接 die（坏包绝不能落到设备上）。
+download_project_pack() {
+    local tag="$1" dest="$2" url alt_url sum_url="" archive
+    if [ "$tag" = "main" ]; then
+        # 主站 github.com 直连经常超时，codeload 秒通 ⇒ 主用 codeload。
+        url="https://codeload.github.com/${GITHUB_REPO}/tar.gz/refs/heads/main"
+        alt_url="https://github.com/${GITHUB_REPO}/archive/refs/heads/main.tar.gz"
+    else
+        url="https://codeload.github.com/${GITHUB_REPO}/tar.gz/refs/tags/${tag}"
+        alt_url="https://github.com/${GITHUB_REPO}/archive/refs/tags/${tag}.tar.gz"
+        # 清单与安装包放在同一个 release 上 —— 校验和的信任边界到此为止：
+        # 它防的是传输损坏 / 中间人 / 资产被误改，**防不了 release 账号被攻破**
+        # （那需要签名，不在校验和的能力范围内）。
+        sum_url="https://github.com/${GITHUB_REPO}/releases/download/${tag}/sha256sums.txt"
+    fi
+    archive="${dest}/archive.tar.gz"
+
+    if fetch_with_fallback "$url" "$alt_url" "$archive" 300; then
+
+        # ── 安装包完整性校验（fail-closed）────────────────────────
+        # 对不上就**中止**：坏包绝不能解到 root 目录里再谈别的。
+        # 清单用标准 sha256sum 格式（`<hash>  <文件名>`），只认第一个
+        # .tar.gz 条目 —— 发布流程约定清单里只放这一个。
+        if [ -n "$sum_url" ]; then
+            info "校验安装包 sha256 ..."
+            if ! fetch_url "$sum_url" "${dest}/sha256sums.txt" 60; then
+                rm -rf "$dest"
+                error "取不到 sha256 清单，无法校验安装包"
+                error "清单 URL: ${sum_url}"
+                error "该版本可能没有发布带校验的安装包"
+                warn "如需跳过校验，请改用 --local <path> 从本地安装"
+                die "拒绝安装未经校验的安装包"
+            fi
+            local expect actual
+            expect="$(awk '$2 ~ /\.tar\.gz$/ {print $1; exit}' "${dest}/sha256sums.txt" | tr -d '\r')"
+            actual="$(sha256_of "$archive")"
+            if [ -z "$expect" ] || [ "$expect" != "$actual" ]; then
+                rm -rf "$dest"
+                error "sha256 校验失败，拒绝安装"
+                error "期望: ${expect:-<清单里没有 .tar.gz 条目>}"
+                error "实际: ${actual}"
+                die "安装包完整性校验未通过"
+            fi
+            ok "sha256 校验通过"
+        else
+            # main 是开发分支，没有 release 资产 ⇒ 无清单可比。
+            # 开发分支本来就不保证可重现，标醒目警告而不是直接拒绝
+            # （拒绝会把「装最新开发代码」这条正常路径堵死）。
+            warn "main 是开发分支，没有 sha256 清单可校验"
+            warn "正式安装请用 release 版本（--version <tag>）"
+        fi
+
+        info "解压..."
+        tar -xzf "$archive" -C "$dest" || die "解压项目包失败"
+        return 0
+    fi
+    error "下载 URL: ${url}"
+    return 1
+}
+
+# 在解压目录里定位项目根（同时有 backend/ 和 frontend/ 的那一层）。
+#
+# 三种布局都要认：
+#   a) base_dir 本身就是项目根
+#   b) base_dir/nftables-publish-v0.7.9-nospa 是项目根
+#   c) base_dir 下一级任意子目录是项目根（GitHub 打包解出来就是这种）
+# 都找不到返回非 0。
+locate_project_root() {
+    local base="$1" d
+    [ -n "$base" ] || return 1
+    if [ -d "${base}/backend" ] && [ -d "${base}/frontend" ]; then
+        printf '%s\n' "$base"
+        return 0
+    fi
+    if [ -d "${base}/nftables-publish-v0.7.9-nospa/backend" ] && \
+       [ -d "${base}/nftables-publish-v0.7.9-nospa/frontend" ]; then
+        printf '%s\n' "${base}/nftables-publish-v0.7.9-nospa"
+        return 0
+    fi
+    for d in "${base}"/*/; do
+        d="${d%/}"
+        [ -d "$d" ] || continue
+        if [ -d "${d}/backend" ] && [ -d "${d}/frontend" ]; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 只拷运行必需的产物到安装目录。
+#
+# 不拷 tests/、.git/、报告/、01-代码/：对运行一点用没有，
+# 却会把设备上仅剩 80MB 的 overlay 撑爆（2026-12-13 在 .163 实测）。
+# 运行时产物（__pycache__ / *.pyc）同样不带。
+copy_runtime_files() {
+    local src="$1" dst="$2" item
+    [ -d "$src" ] || return 1
+    mkdir -p "$dst"
+    for item in backend frontend setup; do
+        [ -d "${src}/${item}" ] || continue
+        cp -r "${src}/${item}" "$dst/"
+    done
+    for item in VERSION README.md CHANGELOG.md; do
+        [ -f "${src}/${item}" ] || continue
+        cp "${src}/${item}" "$dst/"
+    done
+    # 源目录里带缓存的话（本地仓库常有），拷完顺手清掉。
+    find "$dst" -name '__pycache__' -type d -prune -exec rm -rf '{}' \; 2>/dev/null || true
+    find "$dst" -name '*.pyc' -type f -exec rm -f '{}' \; 2>/dev/null || true
+}
+
+# 单文件远程执行自举：把项目整棵树从 GitHub 拉下来，再用仓库里的 setup.sh 接着装。
+#
+# 触发场景：sh /tmp/setup.sh（手上只有一个文件，没有 backend/、frontend/）。
+# 全新 OpenWrt 上 github.com 主站直连超时，codeload.github.com 直连很快
+# ⇒ 主下载源用 codeload，github.com 的 archive 地址留作备用。
+#
+# 临时目录放 /tmp：设备上 /overlay 只剩 80MB，/tmp 有 490MB。
+# 目录名带固定前缀，on_exit 靠它识别并清理。
+bootstrap_from_github() {
+    local tag="${ARG_VERSION:-main}"
+    local tmp_dir proj_dir
+    tmp_dir="$(mktemp -d /tmp/nftweb-bootstrap.XXXXXX 2>/dev/null)" \
+        || die "在 /tmp 下建临时目录失败"
+    # 立刻登记：后面任何一步失败退出，on_exit 都得把它清掉。
+    export _NFTWEB_BOOTSTRAP_TMP="$tmp_dir"
+
+    info "从 GitHub 拉取项目包（${tag}）..."
+    download_project_pack "$tag" "$tmp_dir" \
+        || die "从 GitHub 下载项目包失败（两个源都试过了）"
+
+    proj_dir="$(locate_project_root "$tmp_dir")" \
+        || die "解压后没找到项目目录（缺 backend/ 或 frontend/）"
+    [ -f "${proj_dir}/setup/setup.sh" ] || die "项目包里没有 setup/setup.sh"
+
+    export _NFTWEB_BOOTSTRAPPED=1
+    info "自举完成，改用仓库里的 setup.sh 继续安装: ${proj_dir}"
+    # 换仓库里的脚本接着装：它知道自己的路径，部署阶段直接用本地目录。
+    exec sh "${proj_dir}/setup/setup.sh" --local "$proj_dir" "$@"
+}
+
 deploy_project() {
     info "========== 部署项目 =========="
 
@@ -2136,17 +2332,18 @@ deploy_project() {
     # 优先使用本地路径
     if [ -n "$ARG_LOCAL" ]; then
         info "从本地路径安装: ${ARG_LOCAL}"
-        if [ ! -d "${ARG_LOCAL}/backend" ] || [ ! -d "${ARG_LOCAL}/frontend" ]; then
-            die "本地路径缺少 backend/ 或 frontend/ 目录"
-        fi
+        local src_root
+        src_root="$(locate_project_root "$ARG_LOCAL")" \
+            || die "本地路径缺少 backend/ 或 frontend/ 目录: ${ARG_LOCAL}"
         mkdir -p "$INSTALL_DIR"
-        cp -r "${ARG_LOCAL}/"* "$INSTALL_DIR/"
+        copy_runtime_files "$src_root" "$INSTALL_DIR"
         # 记下本次装进去的版本。
         # 「已完成」判据要靠它比对：版本不同 ⇒ 阶段自动重做，
         # 否则"重跑一遍"会把新版本悄悄跳过。
-        if [ -f "${ARG_LOCAL}/VERSION" ]; then
-            cp "${ARG_LOCAL}/VERSION" "${INSTALL_DIR}/VERSION"
-        else
+        # 源目录的 VERSION 优先（copy_runtime_files 已经拷过去了）；
+        # 源里没有、但脚本自己知道版本时才补写 ——
+        # 绝不用 unknown 覆盖真实版本号。
+        if [ ! -f "${INSTALL_DIR}/VERSION" ] && [ "$VERSION" != "unknown" ]; then
             printf '%s\n' "$VERSION" > "${INSTALL_DIR}/VERSION"
         fi
         ok "✅ 本地部署完成"
@@ -2157,90 +2354,35 @@ deploy_project() {
 
     # GitHub 安装
     local tag="${ARG_VERSION:-main}"
-    local url sum_url=""
-    if [ "$tag" = "main" ]; then
-        url="https://github.com/${GITHUB_REPO}/archive/refs/heads/main.tar.gz"
-    else
-        url="https://github.com/${GITHUB_REPO}/archive/refs/tags/${tag}.tar.gz"
-        # 清单与安装包放在同一个 release 上 —— 校验和的信任边界到此为止：
-        # 它防的是传输损坏 / 中间人 / 资产被误改，**防不了 release 账号被攻破**
-        # （那需要签名，不在校验和的能力范围内）。
-        sum_url="https://github.com/${GITHUB_REPO}/releases/download/${tag}/sha256sums.txt"
-    fi
-    local tmp_dir
+    local tmp_dir src_dir=""
     tmp_dir="$(mktemp -d)"
 
     info "下载 ${PROJECT_NAME} ${tag} ..."
-    if curl --connect-timeout 30 --max-time 300 --retry 2 --retry-delay 3 \
-         -fsSL -o "${tmp_dir}/archive.tar.gz" "$url" 2>/dev/null; then
+    if download_project_pack "$tag" "$tmp_dir"; then
 
-        # ── 安装包完整性校验（fail-closed）────────────────────────
-        # 对不上就**中止**：坏包绝不能解到 root 目录里再谈别的。
-        # 清单用标准 sha256sum 格式（`<hash>  <文件名>`），只认第一个
-        # .tar.gz 条目 —— 发布流程约定清单里只放这一个。
-        if [ -n "$sum_url" ]; then
-            info "校验安装包 sha256 ..."
-            if ! curl --connect-timeout 30 --max-time 60 --retry 2 \
-                 -fsSL -o "${tmp_dir}/sha256sums.txt" "$sum_url" 2>/dev/null; then
-                rm -rf "$tmp_dir"
-                error "取不到 sha256 清单，无法校验安装包"
-                error "清单 URL: ${sum_url}"
-                error "该版本可能没有发布带校验的安装包"
-                warn "如需跳过校验，请改用 --local <path> 从本地安装"
-                die "拒绝安装未经校验的安装包"
-            fi
-            local expect actual
-            expect="$(awk '$2 ~ /\.tar\.gz$/ {print $1; exit}' "${tmp_dir}/sha256sums.txt" | tr -d '\r')"
-            actual="$(sha256_of "${tmp_dir}/archive.tar.gz")"
-            if [ -z "$expect" ] || [ "$expect" != "$actual" ]; then
-                rm -rf "$tmp_dir"
-                error "sha256 校验失败，拒绝安装"
-                error "期望: ${expect:-<清单里没有 .tar.gz 条目>}"
-                error "实际: ${actual}"
-                die "安装包完整性校验未通过"
-            fi
-            ok "sha256 校验通过"
-        else
-            # main 是开发分支，没有 release 资产 ⇒ 无清单可比。
-            # 开发分支本来就不保证可重现，标醒目警告而不是直接拒绝
-            # （拒绝会把「装最新开发代码」这条正常路径堵死）。
-            warn "main 是开发分支，没有 sha256 清单可校验"
-            warn "正式安装请用 release 版本（--version <tag>）"
-        fi
-
-        info "解压..."
-        tar -xzf "${tmp_dir}/archive.tar.gz" -C "$tmp_dir"
-
-        mkdir -p "$INSTALL_DIR"
-        # 查找解压后的项目目录（可能是 ghost-firewall-{tag} 或 ghost-firewall-{tag#v}）
-        local src_dir=""
-        for candidate in "ghost-firewall-${tag#v}" "ghost-firewall-${tag}" "ghost-firewall-main"; do
-            if [ -d "${tmp_dir}/${candidate}" ]; then
-                src_dir="${tmp_dir}/${candidate}"
-                break
-            fi
-        done
-        # 如果精确匹配失败，取 tmp_dir 下唯一的子目录
+        # 找解压后的项目根（GitHub 打包解出来是 ghost-firewall-{tag}/ 这种一层子目录）
+        src_dir="$(locate_project_root "$tmp_dir")" || src_dir=""
         if [ -z "$src_dir" ]; then
-            src_dir="$(find "$tmp_dir" -mindepth 1 -maxdepth 1 -type d | head -1)"
-        fi
-        if [ -n "$src_dir" ] && [ -d "$src_dir" ]; then
-            cp -r "${src_dir}/." "$INSTALL_DIR/"
-        else
-            error "解压后未找到项目目录"
+            error "解压后未找到项目目录（缺 backend/ 或 frontend/）"
             rm -rf "$tmp_dir"
             return 1
         fi
 
+        mkdir -p "$INSTALL_DIR"
+        copy_runtime_files "$src_dir" "$INSTALL_DIR"
+
         rm -rf "$tmp_dir"
-        printf '%s\n' "$VERSION" > "${INSTALL_DIR}/VERSION"
+        # 版本：源包里的 VERSION 优先（copy_runtime_files 已经拷过去了）；
+        # 源里没有、但脚本自己知道版本时才补写 —— 绝不用 unknown 覆盖真实版本号。
+        if [ ! -f "${INSTALL_DIR}/VERSION" ] && [ "$VERSION" != "unknown" ]; then
+            printf '%s\n' "$VERSION" > "${INSTALL_DIR}/VERSION"
+        fi
         ok "✅ 项目部署完成 (${tag})"
         remove_obsolete_files
         restart_panel_service
     else
         rm -rf "$tmp_dir"
-        error "从 GitHub 下载失败（仓库可能尚未公开或版本不存在）"
-        error "下载 URL: ${url}"
+        error "从 GitHub 下载失败（两个源都试过了：仓库可能尚未公开或版本不存在）"
         error "错误详情：请检查网络连接或确认版本 ${tag} 是否存在"
         warn "请使用 --local <path> 从本地安装"
         die "❌ 无法获取项目文件"
@@ -2898,6 +3040,16 @@ main() {
     # 但要把 CURRENT_STAGE 设对，失败提示才知道卡在哪。
     CURRENT_STAGE="环境检查"
     check_env
+
+    # ── 单文件远程执行自举 ──────────────────────────────
+    # 触发条件：手上只有一个 setup.sh（脚本同级没有 backend/），
+    #   也就是「curl 下来的单文件直接跑」这种用法。
+    #   在仓库里直接跑（setup/ 的上一级有 backend/）不走这条路径。
+    if [ -z "$ARG_LOCAL" ] && \
+       [ ! -d "$(dirname "$0")/../backend" ] && \
+       [ "${_NFTWEB_BOOTSTRAPPED:-0}" != "1" ]; then
+        bootstrap_from_github "$@"
+    fi
 
     # ── 阶段 2~9：每个阶段都带「已完成就跳过」的判据 ──
     #

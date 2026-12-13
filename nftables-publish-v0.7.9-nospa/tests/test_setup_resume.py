@@ -647,6 +647,9 @@ def main():
             'INSTALL_DIR="$d/dst"\n'
             'ARG_LOCAL="$d/src"\n'
             'ARG_FORCE=1\n'
+            # 沙箱里 setup.sh 旁边没有 VERSION 文件 ⇒ 脚本读到的是 unknown；
+            # 真实运行时 setup/ 的上一级就有 VERSION，这里补上同样的条件。
+            'VERSION="0.8.8"\n'
             'deploy_project >/dev/null 2>&1\n'
             'if [ ! -f "$INSTALL_DIR/VERSION" ]; then echo "部署后没记版本"; exit 1; fi\n'
             'echo OK-DEPLOYVER\n',

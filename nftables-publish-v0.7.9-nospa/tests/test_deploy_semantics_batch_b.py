@@ -203,7 +203,7 @@ rc_tar = subprocess.run(['tar', '-czf', tarball, '-C', tarroot,
 check('沙箱 tar 包制作成功', rc_tar.returncode == 0, rc_tar.stderr[-200:])
 script4 = make_setup_script(
     inst4, initd4,
-    url_rewrite=('url="https://github.com/${GITHUB_REPO}/archive/refs/heads/main.tar.gz"',
+    url_rewrite=('url="https://codeload.github.com/${GITHUB_REPO}/tar.gz/refs/heads/main"',
                  'url="file://%s"' % tarball),
     call='deploy_project')
 rc4, out4 = run_sh(script4)
