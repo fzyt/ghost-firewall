@@ -2223,24 +2223,20 @@ download_project_pack() {
 
 # 在解压目录里定位项目根（同时有 backend/ 和 frontend/ 的那一层）。
 #
-# 三种布局都要认：
+# GitHub 打包的层级不固定，四种布局都要认：
 #   a) base_dir 本身就是项目根
-#   b) base_dir/nftables-publish-v0.7.9-nospa 是项目根
-#   c) base_dir 下一级任意子目录是项目根（GitHub 打包解出来就是这种）
+#   b) base_dir/<项目名> 是项目根
+#   c) base_dir/<任意子目录> 是项目根
+#   d) base_dir/<归档名>/<项目名> 是项目根
+#      ← codeload 真机就是这个（2026-12-14 在 .163 实测踩中）：
+#        codeload 解出 ghost-firewall-main/，项目根还在它下面一层，
+#        只认一层的旧实现三种布局全不匹配 ⇒ 全新机一条命令装不上。
 # 都找不到返回非 0。
 locate_project_root() {
     local base="$1" d
     [ -n "$base" ] || return 1
-    if [ -d "${base}/backend" ] && [ -d "${base}/frontend" ]; then
-        printf '%s\n' "$base"
-        return 0
-    fi
-    if [ -d "${base}/nftables-publish-v0.7.9-nospa/backend" ] && \
-       [ -d "${base}/nftables-publish-v0.7.9-nospa/frontend" ]; then
-        printf '%s\n' "${base}/nftables-publish-v0.7.9-nospa"
-        return 0
-    fi
-    for d in "${base}"/*/; do
+    # glob 没匹配上时原样保留（POSIX sh 行为），[ -d ] 会把它挡掉。
+    for d in "${base}" "${base}"/*/ "${base}"/*/*/; do
         d="${d%/}"
         [ -d "$d" ] || continue
         if [ -d "${d}/backend" ] && [ -d "${d}/frontend" ]; then
@@ -2360,7 +2356,7 @@ deploy_project() {
     info "下载 ${PROJECT_NAME} ${tag} ..."
     if download_project_pack "$tag" "$tmp_dir"; then
 
-        # 找解压后的项目根（GitHub 打包解出来是 ghost-firewall-{tag}/ 这种一层子目录）
+        # 找解压后的项目根（GitHub 打包的层级不固定，交给 locate_project_root 认）
         src_dir="$(locate_project_root "$tmp_dir")" || src_dir=""
         if [ -z "$src_dir" ]; then
             error "解压后未找到项目目录（缺 backend/ 或 frontend/）"

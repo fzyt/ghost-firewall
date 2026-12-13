@@ -336,7 +336,7 @@ try:
           bool(got) and got[0] == 'https://example.com/a.tar.gz', f'实际请求 {got}')
 
     # ============================================================
-    sec('2. locate_project_root：三种布局都要认')
+    sec('2. locate_project_root：四种布局都要认')
     # ============================================================
 
     base = os.path.join(TMP, 'case-a')
@@ -359,10 +359,21 @@ try:
     check('布局 c：base 下一级子目录是项目根时返回该路径',
           rc == 0 and want in out.splitlines(), out.strip()[-120:])
 
+    # 布局 d：codeload 真机布局 —— 归档名下面还有一层项目名。
+    # 2026-12-14 在 .163 实测踩中：只认一层的旧实现到这儿就返回非 0，
+    # 全新机一条命令直接装不上。
+    base = os.path.join(TMP, 'case-d')
+    make_project_tree(os.path.join(base, 'ghost-firewall-main',
+                                   'nftables-publish-v0.7.9-nospa'))
+    rc, out = sh_snippet(LIB, 'locate_project_root "$BASE"\n', env={'BASE': base})
+    want = os.path.join(base, 'ghost-firewall-main', 'nftables-publish-v0.7.9-nospa')
+    check('布局 d：base/归档名/项目名 是项目根时返回该路径（codeload 真机布局）',
+          rc == 0 and want in out.splitlines(), out.strip()[-120:])
+
     base = os.path.join(TMP, 'case-none')
     os.makedirs(base, exist_ok=True)
     rc, out = sh_snippet(LIB, 'locate_project_root "$BASE"\n', env={'BASE': base})
-    check('三种布局都不匹配时返回非 0', rc != 0, f'rc={rc}')
+    check('四种布局都不匹配时返回非 0', rc != 0, f'rc={rc}')
 
     # ============================================================
     sec('3. 精简拷贝：只带运行必需项')
