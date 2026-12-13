@@ -21,20 +21,6 @@ Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路�
 
 ---
 
-## 推广物料
-
-| 物料 | 说明 |
-|------|------|
-| [Ghost Firewall 推广视频（终端风版）](./05-媒体/Ghost-Firewall-推广视频-180s-终端风版.mp4) | **当前主推**：3 分钟完整讲解版，含中文旁白，整片视觉为终端代码风（终端窗口里逐行刷出命令与输出）。默认无入口 → 敲门才开门 → 敲门怎么敲 → 敲对之后的放行 → 服务汇聚到一个网关 → 进门前过认证 → 功能全景 → 一键部署 OpenWrt → 收尾（成片体积大，不入库，本仓库只留源码与文档） |
-| [Ghost Firewall 推广视频（配音版）](./05-媒体/Ghost-Firewall-推广视频-180s-配音版.mp4) | 第四版：同样 3 分钟、同样旁白，视觉是插画 + 标题风格；[无配音版](./05-媒体/Ghost-Firewall-推广视频-180s.mp4) 为同一分镜的静音版 |
-| [讲解页（内网在线）](http://192.168.100.218:8097/) | 单文件零依赖的可视化讲解页，已部署在 do 主机（systemd --user，端口 8097，开机自启） |
-| [讲解页源文件](./03-文档/讲解页-Ghost-Firewall.html) | 浏览器直接打开即可 |
-| [旁白稿](./03-文档/旁白稿-180s.md) | 全片 9 段语音讲解文案（逐段时轴、字数、语速、合成流水线），也是 `synth-voice.py` 的直接输入；画面文案的唯一真相源是 `timeline.json` 的 `copy.screen` |
-| [成片记录](./04-文档/成片记录-2026-11-19-终端风版.md) | 终端风这一版：改了什么、九段终端内容、质检数据、踩坑；[上一版](./04-文档/成片记录-2026-11-18-配音版.md) |
-| [推广视频工程](./01-代码/推广视频工程/) | 剪辑表 `timeline.json`、分镜页面、终端风基建 `terminal.js`、配乐与配音脚本、渲染与质检管线；`check-fonts.mjs` 守字体覆盖（防豆腐块），`selfcheck-all.mjs` 跑全片自检 |
-
----
-
 ## 三个入口，三种暴露面
 
 | 入口 | 地址 | 暴露面 | 用途 |
@@ -53,14 +39,14 @@ Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路�
 | 模块 | 说明 |
 |------|------|
 | **认证网关** | 单端口汇聚所有服务，按路径前缀区分，公网访问需认证 |
-| **端口敲门** | 自定义 4 端口敲门序列，敲对才把来源 IP 加进白名单 |
+| **端口敲门** | 自定义 4 端口敲门序列，敲对才把来源 IP 加进白名单；敲门成功可自动发送 SMTP 邮件通知（支持 QQ 邮箱等） |
 | **端口转发** | TCP / UDP 转发，IPv4 / IPv6 双栈 |
 | **反代管理** | Nginx 反向代理，SSL 证书（手动上传 + ACME 自动申请），多 DNS 服务商；路径改写**新建时自动探测上游**，不用手填 |
 | **DDNS** | 通用 DDNS + 阿里云 DDNS，多 DNS 服务商，支持 IPv6 来源地址选择 |
 | **访问控制** | LAN 模式 / 信任 IP 模式 |
 | **名单管理** | IP 黑白名单 |
 | **国外 IP 拦截** | 自动拦截境外 IP |
-| **DNS 局域网解析** | 允许 LAN 设备通过路由器查询内网 DNS 服务器；证书基础域名自动写入 dnsmasq，LAN 内可直接用域名访问 |
+| **DNS 设置** | 上游 DNS 配置、本地域名解析管理、DHCP 下发 DNS（Option 6）、LAN DNS 防绕过（拦截 / 透明劫持）及连通性测试；证书基础域名自动写入 dnsmasq |
 | **防火墙状态** | nftables 规则实时查看 |
 | **日志管理** | 各类日志开关 + 环形缓冲上限 + 远程日志转发（logd） |
 | **系统日志** | 系统日志与认证审计合并为一条时间线，带设备指纹，可按级别 / 来源筛选，导出 CSV / JSON |
@@ -149,7 +135,7 @@ sh /tmp/setup.sh --force
 │   ├── tools/
 │   │   ├── deploy.sh             # 升级部署脚本（开发机执行，SSH 驱动设备）
 │   │   └── verify-fixes.sh       # 真机复验
-│   └── tests/                    # 43 个测试文件 + 34 个变异脚本
+│   └── tests/                    # 110 个测试文件 + 74 个变异脚本
 ├── 04-文档/                      # 常见问题解决指南
 ├── 报告/                         # 安全审查报告、问题清单、真机测试记录
 └── *.md                          # 设计文档与历史审查 / 验收报告
@@ -161,9 +147,6 @@ sh /tmp/setup.sh --force
 
 | 文档 | 内容 |
 |------|------|
-| [Ghost Firewall 讲解页](./03-文档/讲解页-Ghost-Firewall.html) | 单文件零依赖的可视化讲解页，浏览器直接打开 |
-| [推广视频旁白稿](./03-文档/旁白稿-180s.md) | 180s 成片的逐段语音讲解文案（时轴 / 字数 / 语速 / 念法约定），合成脚本直接读它 |
-| [讲解页站点 service](./02-部署/ghost-firewall-explainer.service) | do 主机上的静态服务单元（systemd --user，端口 8097，开机自启） |
 | [项目本体 README](./nftables-publish-v0.7.9-nospa/README.md) | 功能详解、装机、升级部署、已知限制、浏览器实测方法 |
 | [装机细节 SETUP.md](./nftables-publish-v0.7.9-nospa/setup/SETUP.md) | 安装过程说明与 OpenWrt 25.x 的坑 |
 | [常见问题解决指南](./04-文档/常见问题解决指南.md) | FAQ |
@@ -180,7 +163,7 @@ sh /tmp/setup.sh --force
 ```bash
 cd nftables-publish-v0.7.9-nospa
 
-# 全量回归（行为级测试 + 34 个变异脚本，零外部依赖）
+# 全量回归（行为级测试 + 74 个变异脚本，零外部依赖）
 bash tests/run_all.sh
 
 # 真浏览器 e2e（playwright-core + Chromium，装在仓库外）
@@ -212,8 +195,10 @@ bash tests/run-e2e.sh portal    # 认证门户全链路
 - **Zero CDN** — Alpine.js and Tailwind are vendored locally, so the Content-Security-Policy can be strict.
 - **Not exposed by default** — since v0.8.0 the admin panel is LAN-only; the single public entry point is an
   authenticated reverse-proxy gateway.
-- **Features** — firewall rules, port knocking, port forwarding, DDNS, Nginx reverse proxy with
-  ACME-managed certificates, IP allow/deny lists, geo-blocking, log management and export.
+- **Features** — firewall rules, port knocking (with optional SMTP email notification on success),
+  port forwarding, DDNS, DNS settings (upstream resolvers, local domain records, DHCP-provided DNS
+  and LAN DNS anti-bypass), Nginx reverse proxy with ACME-managed certificates, IP allow/deny lists,
+  geo-blocking, log management and export.
   Reverse-proxy path rewriting is **auto-detected when a rule is created** — no manual
   prefix or toggle to fill in.
 - **Install** — one command on OpenWrt (24.10 / opkg or 25.x / apk):
