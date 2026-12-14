@@ -14,6 +14,27 @@ TEMPLATE_PATH_SERVER = os.path.join(os.path.dirname(__file__), 'templates', 'nft
 # 一起失效），不只是这一个元素失效。宁可丢弃这个元素，也不能拖垮整份规则。
 LIST_ELEM_MAX_TIMEOUT = 604800
 
+# 敲门协议切换（UDP → TCP）的规则表达式。
+#
+# 只认这 5 种敲门端口写法：{ $KNOCK1_PORT, …, $KNOCK4_PORT } 和
+# $KNOCK1_PORT ~ $KNOCK4_PORT。模板里其它 udp dport 规则
+# （DHCP 68/546/547、DNS 53、BOTNET-UDP、port1900、@udp_services）
+# 一律不匹配 ⇒ 不会被误伤。
+#
+# 为什么必须匹配纯 SYN（tcp flags & (fin|syn|rst|ack) == syn）：
+#   · 只让「握手开始的第一个 SYN」推进敲门状态机。泛匹配（tcp dport X）
+#     会把后续的 ACK/数据/RST 也算成一次敲门 —— 敲门端口上若还跑着
+#     别的服务，正常业务流量会被当成「敲错顺序」直接把来源拉黑；
+#   · 链尾仍然是 drop（不回 SYN-ACK 也不回 RST）⇒ 对外保持隐身。
+#
+# ⚠️ 纯 SYN 匹配**挡不住客户端自己的 SYN 重传**（重传包仍是 SYN，照样
+#   计入 @knock_rate4 的限流桶）。TCP 模式请用「每个端口只发一个包就
+#   换端口」的客户端（hping3 --syn / nc -z -w 1），别用会重传的 connect()。
+_KNOCK_UDP_RE = re.compile(
+    r'udp dport\s+(\{\s*\$KNOCK1_PORT\s*,\s*\$KNOCK2_PORT\s*,\s*'
+    r'\$KNOCK3_PORT\s*,\s*\$KNOCK4_PORT\s*\}|\$KNOCK[1-4]_PORT)(?![A-Za-z0-9_])')
+_KNOCK_TCP_PREFIX = 'tcp flags & (fin|syn|rst|ack) == syn tcp dport '
+
 
 def split_list_elem(raw):
     """把名单元素的中间形态拆成 (ip, timeout_clause)。
@@ -84,6 +105,28 @@ def _china_log_block(platform):
             '        #%sip saddr != @china_ipv4 drop' % (pfx, pfx))
 
 
+def _apply_knock_protocol(template, protocol):
+    """把敲门规则从 UDP 换成 TCP（只匹配纯 SYN 包）。
+
+    protocol 不是 'tcp' 时**原样返回** —— UDP 模式的渲染结果必须与
+    改动前逐字节一致（OpenWrt 既有行为一个字都不能动）。
+
+    为什么可以在变量替换之前做：模板里的敲门端口是 `$KNOCK1_PORT` 这种
+    **引用**，变量替换只改 `define KNOCK1_PORT = 1` 那一行本身
+    （见本文件第 3 步），规则正文里的引用原样保留 ⇒ 两种顺序都能准确命中。
+    """
+    if str(protocol or '').strip().lower() != 'tcp':
+        return template
+    out = []
+    for line in template.split('\n'):
+        # 注释行不动：模板里有被注释掉的敲门示例（UDP 写法）。
+        if line.lstrip().startswith('#'):
+            out.append(line)
+            continue
+        out.append(_KNOCK_UDP_RE.sub(lambda m: _KNOCK_TCP_PREFIX + m.group(1), line))
+    return '\n'.join(out)
+
+
 def generate_rules(variables, log_switches, list_elements=None):
     """
     根据变量和日志开关生成最终规则。
@@ -97,6 +140,10 @@ def generate_rules(variables, log_switches, list_elements=None):
     """
     platform = variables.get('PLATFORM', 'openwrt')
     template = load_template(platform)
+
+    # 敲门协议：tcp 时把敲门规则从 UDP 换成 TCP（只匹配纯 SYN）。
+    # udp（缺省）时这里是空操作 ⇒ 渲染结果与改动前逐字节一致。
+    template = _apply_knock_protocol(template, variables.get('KNOCK_PROTOCOL', 'udp'))
 
     # 0. 处理中国IP拦截开关（在日志开关之前，因为日志开关依赖这些行）
     if variables.get("CHINA_IP_BLOCK") == "true":

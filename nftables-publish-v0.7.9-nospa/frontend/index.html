@@ -912,6 +912,18 @@
                 class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
             </div>
           </div>
+          <div class="max-w-md">
+            <label class="block text-sm font-medium mb-1">敲门协议</label>
+            <select x-model="config.knock_protocol"
+              class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
+              <option value="udp">UDP（默认）</option>
+              <option value="tcp">TCP（仅匹配 SYN 包，不回响应）</option>
+            </select>
+            <p class="text-xs text-gray-500 mt-1"
+              x-text="config.knock_protocol === 'tcp'
+                ? 'TCP 模式：只匹配纯 SYN 包，链尾仍 drop（不回 SYN-ACK 也不回 RST），对外保持隐身。客户端示例：nc -z -w 1 路由器IP 端口'
+                : 'UDP 模式：按顺序向 4 个端口各发一个 UDP 包。客户端示例：nc -u -w 1 路由器IP 端口'"></p>
+          </div>
           <div class="flex items-center gap-3 pt-2">
             <label class="text-sm font-medium whitespace-nowrap">白名单超时时间:</label>
             <input type="number" x-model.number="whitelistTimeoutValue" min="1"

@@ -744,6 +744,8 @@ function app() {
         if (!this.config.dns_hijack_mode) this.config.dns_hijack_mode = 'off';
         if (this.config.dns_hijack_target === undefined) this.config.dns_hijack_target = '';
         if (!this.config.access_mode) this.config.access_mode = 'lan';
+        // 敲门协议：旧配置没有这个键时回落 udp（保持既有行为）
+        if (!this.config.knock_protocol) this.config.knock_protocol = 'udp';
         if (!this.config.forward_rules || this.config.forward_rules.length === 0) {
           this.config.forward_rules = [];
         }

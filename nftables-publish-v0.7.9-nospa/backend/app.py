@@ -955,6 +955,9 @@ DEFAULT_CONFIG = {
     "knock2_port": 2,
     "knock3_port": 3,
     "knock4_port": 4,
+    # 敲门协议：udp（默认）或 tcp。
+    # 缺省/旧配置回落 udp —— 保持 OpenWrt 既有行为逐字节不变。
+    "knock_protocol": "udp",
     # 白名单超时时间（秒），默认 5 小时
     "whitelist_timeout": 18000,
     # 手动加白名单的时效（秒），默认 10 分钟。
@@ -2059,6 +2062,14 @@ def validate_config(cfg):
         if key in cfg and not _is_port(cfg[key]):
             errs.append(f'{key} 端口非法: {cfg[key]!r}（只允许 1-65535）')
 
+    # 敲门协议：白名单只有 udp / tcp，大小写不敏感（落盘值由 config_to_variables
+    # 规范成小写）。它会被拼进 nft 规则文本（tcp flags & (fin|syn|rst|ack) == syn …），
+    # 非法值会让整套规则加载失败 —— 所以这里直接拒绝。
+    if 'knock_protocol' in cfg:
+        _kp = str(cfg.get('knock_protocol') or '').strip().lower()
+        if _kp not in ('udp', 'tcp'):
+            errs.append(f"knock_protocol 非法: {cfg.get('knock_protocol')!r}（只允许 udp / tcp）")
+
     # 平台标识：只认两个显式值。写成别的东西会让平台判定行为不可预期。
     if 'platform' in cfg:
         _plat = str(cfg.get('platform') or '').strip()
@@ -2895,6 +2906,9 @@ def config_to_variables(config):
         "KNOCK2_PORT": str(_safe_port(config.get("knock2_port", 2), 2)),
         "KNOCK3_PORT": str(_safe_port(config.get("knock3_port", 3), 3)),
         "KNOCK4_PORT": str(_safe_port(config.get("knock4_port", 4), 4)),
+        # 敲门协议：只有 tcp 会切换规则，其它一律按 udp 处理。
+        "KNOCK_PROTOCOL": ("tcp" if str(config.get("knock_protocol", "udp")).strip().lower() == "tcp"
+                           else "udp"),
         "PORT_SETS_BLOCK": port_sets_block,
         "TRUSTED_IP4": _safe_ip(config.get("trusted_ip4", ""), 4, "192.168.4.229", strict=True),
         "TRUSTED_IP6": _safe_ip(config.get("trusted_ip6", ""), 6, "fd93:86bb:a142:0:e9d:92ff:fe87:fd28", strict=True),
@@ -3384,6 +3398,9 @@ def get_knock_info():
         'data': {
             'knock_ports': ports,
             'knock_ports_str': ",".join(str(p) for p in ports),
+            # 客户端要知道用 UDP 还是 TCP 敲门，否则发了包对方也不认。
+            'knock_protocol': ('tcp' if str(cfg.get('knock_protocol', 'udp')).strip().lower() == 'tcp'
+                               else 'udp'),
             'router_ip4': _safe_ip(cfg.get('router_ip4', ''), 4, ""),
         },
     })
