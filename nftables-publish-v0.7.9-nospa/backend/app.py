@@ -8,6 +8,7 @@ import dhcp_hosts
 import dns_config
 import knock_notify
 import platform_mode
+import spa_fwknop
 
 # ======================= 认证配置 =======================
 AUTH_PASSWORD_FILE = os.environ.get(
@@ -1027,6 +1028,8 @@ DEFAULT_CONFIG = {
     "dns_hijack_target": "",
     # 端口敲门成功邮件通知（授权码单独存 0600 文件，不写进 config.json）
     "knock_notify": dict(knock_notify.DEFAULT_NOTIFY_CONFIG),
+    # SPA 单包授权（fwknop 兼容）。密钥单独存 0600 文件，这里只放开关与参数。
+    "spa": dict(spa_fwknop.DEFAULT_SPA_CONFIG),
     # ── v0.8.0 新增：部署模式 + 认证网关 ──────────────────────────
     # 部署模式。openwrt = 路由器本机（fw4 被接管，默认）。
     # linux_gateway = 普通 Linux 主机，前面有主路由做端口映射。
@@ -2893,6 +2896,9 @@ def config_to_variables(config):
     # 自动检测网络段（接口名取自本份 config，不写死 br-lan / pppoe-wan）
     detected = _auto_detect_network(config)
 
+    # SPA 单包授权配置（非法值由 merge_spa_config 回落默认值）。
+    spa_conf = spa_fwknop.merge_spa_config(config)
+
     variables = {
         "WAN_IF": f'"{_safe_iface(config.get("wan_if"), "pppoe-wan")}"',
         "LAN_IF": f'"{_safe_iface(config.get("lan_if"), "br-lan")}"',
@@ -2909,6 +2915,10 @@ def config_to_variables(config):
         # 敲门协议：只有 tcp 会切换规则，其它一律按 udp 处理。
         "KNOCK_PROTOCOL": ("tcp" if str(config.get("knock_protocol", "udp")).strip().lower() == "tcp"
                            else "udp"),
+        # SPA 单包授权：渲染层据此在敲门跳转前插一行限速放行规则。
+        # 端口非法时给空串 ⇒ 渲染层不注入（fail-closed，不生成坏规则）。
+        "SPA_ENABLED": ("true" if spa_conf.get("enabled") else "false"),
+        "SPA_PORT": spa_fwknop.spa_port_str(spa_conf.get("port")),
         "PORT_SETS_BLOCK": port_sets_block,
         "TRUSTED_IP4": _safe_ip(config.get("trusted_ip4", ""), 4, "192.168.4.229", strict=True),
         "TRUSTED_IP6": _safe_ip(config.get("trusted_ip6", ""), 6, "fd93:86bb:a142:0:e9d:92ff:fe87:fd28", strict=True),
@@ -16547,6 +16557,116 @@ def api_knock_notify_test_webhook():
     return jsonify({'success': True, 'data': res})
 
 
+# ── SPA 单包授权（fwknop 兼容）接口（实现在 backend/spa_fwknop.py）────────
+
+
+def _spa_nft_writer(args):
+    """SPA 放行用的 nft 写入口。
+
+    复用名单写内核的 _nft_set_write —— 它持 _FW_APPLY_LOCK，
+    避免与「重建规则集」交叉执行（为什么必须持锁见那个函数的注释）。
+    """
+    proc = _nft_set_write(args)
+    return proc.returncode == 0, (proc.stderr or '').strip()
+
+
+@app.route('/api/spa/config', methods=['GET'])
+def api_spa_get():
+    """读取 SPA 配置（脱敏）。绝不回显已有密钥明文。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    try:
+        cfg = load_config()
+        data = spa_fwknop.get_spa_view(cfg)
+    except Exception as e:
+        print(f'[ERROR] 读取 SPA 配置失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'SPA_READ_FAILED',
+                        'message': '读取 SPA 配置失败，详情请查看面板日志'}), 500
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/spa/config', methods=['POST'])
+def api_spa_save():
+    """保存 SPA 配置。
+
+    密钥可选：给了就写进 0600 文件（必须成对），不给就保持原样。
+    保存后通知监听线程重载 —— 改端口/开关时平滑重绑。
+    """
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'success': False, 'code': 'BAD_REQUEST',
+                        'message': '请求体必须是 JSON 对象'}), 400
+    try:
+        clean = spa_fwknop.validate_spa_config(body)
+        key_b64 = body.get('key_b64')
+        hmac_key_b64 = body.get('hmac_key_b64')
+        if bool(key_b64) != bool(hmac_key_b64):
+            raise spa_fwknop.SpaError('key_b64 与 hmac_key_b64 必须成对提供')
+        if key_b64 and hmac_key_b64:
+            spa_fwknop.save_spa_keys(key_b64, hmac_key_b64)
+    except spa_fwknop.SpaError as e:
+        return jsonify({'success': False, 'code': 'SPA_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 保存 SPA 配置失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'SPA_SAVE_FAILED',
+                        'message': '保存 SPA 配置失败，详情请查看面板日志'}), 500
+
+    def _mutate(cfg):
+        cfg['spa'] = clean
+        return cfg
+
+    try:
+        update_config(_mutate)
+    except Exception as e:
+        print(f'[ERROR] 写 SPA 配置落盘失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'SPA_SAVE_FAILED',
+                        'message': '保存 SPA 配置失败，详情请查看面板日志'}), 500
+
+    watcher = spa_fwknop.get_watcher()
+    if watcher is not None:
+        watcher.reload()
+    try:
+        cfg = load_config()
+        data = spa_fwknop.get_spa_view(cfg)
+    except Exception:
+        data = spa_fwknop.get_spa_view({})
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/spa/generate-keys', methods=['POST'])
+def api_spa_generate_keys():
+    """生成新密钥并落盘（0600）。明文只在本次响应里出现一次。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    try:
+        keys = spa_fwknop.generate_spa_keys()
+        spa_fwknop.save_spa_keys(keys['key_b64'], keys['hmac_key_b64'])
+    except spa_fwknop.SpaError as e:
+        return jsonify({'success': False, 'code': 'SPA_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 生成 SPA 密钥失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'SPA_KEYGEN_FAILED',
+                        'message': '生成密钥失败，详情请查看面板日志'}), 500
+    watcher = spa_fwknop.get_watcher()
+    if watcher is not None:
+        watcher.reload()
+    conf = spa_fwknop.merge_spa_config(load_config())
+    return jsonify({'success': True, 'data': {
+        'key_b64': keys['key_b64'],
+        'hmac_key_b64': keys['hmac_key_b64'],
+        'fwknoprc': spa_fwknop.build_fwknoprc(conf, keys),
+        'client_command': spa_fwknop.build_client_command(conf),
+        'message': '密钥已生成并保存到 0600 文件。请立即复制保存 —— 刷新页面后不再显示明文。',
+    }})
+
+
 @app.route('/api/rules/health', methods=['GET'])
 def rules_health():
     """返回当前 nftables ruleset 健康状态（前端可查询/展示）
@@ -16812,6 +16932,13 @@ def _start_servers():
         knock_notify.start_watcher(load_config)
     except Exception as e:
         print(f'[WARN] 启动敲门邮件监听线程失败（不影响面板）: {type(e).__name__}: {e}', flush=True)
+
+    # SPA 单包授权监听：只有配置里 spa.enabled=true 时才会真正绑端口，
+    # 线程本身先起来 ⇒ 面板上打开开关后无需重启即可生效。
+    try:
+        spa_fwknop.start_watcher(load_config, nft_writer=_spa_nft_writer)
+    except Exception as e:
+        print(f'[WARN] 启动 SPA 监听线程失败（不影响面板）: {type(e).__name__}: {e}', flush=True)
 
     try:
         https_server.serve_forever()

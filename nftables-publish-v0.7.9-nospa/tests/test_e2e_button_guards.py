@@ -244,6 +244,13 @@ EXPECT = {
     # Bark 设备…），真机 e2e 默认档点下去会污染真实群 ⇒ 破坏性档。
     # 中文标签「发送测试 Webhook」没有破坏性关键词 ⇒ 判据靠**英文动作名**。
     'testKnockWebhook':   ('des', '发送测试 Webhook'),
+    # SPA 单包授权（2026-12-15 新增）。
+    # saveSpaConfig 会改配置并让监听线程重绑 UDP 端口；
+    # generateSpaKeys 会**轮换密钥** —— 旧密钥立刻失效，已配好的客户端全部要重配
+    # ⇒ 两个都是破坏性档，默认档必须跳过，要显式 --destructive。
+    # 中文标签「保存 SPA 配置」里的「保存」太泛，判据靠**英文动作名**。
+    'saveSpaConfig':     ('des', '保存 SPA 配置'),
+    'generateSpaKeys':   ('des', '生成新密钥'),
     # 只读与开窗 ⇒ 普通档
     'loadPublicIp':       ('normal', '查询'),
     'openDhcpHostForm':   ('normal', '新增静态绑定'),

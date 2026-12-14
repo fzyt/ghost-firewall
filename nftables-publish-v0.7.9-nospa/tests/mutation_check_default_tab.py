@@ -178,13 +178,22 @@ MUTATIONS = [
      [("""        this.firewallStatusError = e.message || '查询失败';""",
        """        void e;""")]),
 
+    # 注意：锚点必须跟着 init() 的实际调用序列一起更新（2026-12-15 踩到）：
+    # 批次 3 往 loadConfig() 后面插了 loadSpaConfig()（SPA 单包授权配置），
+    # 原来的三行锚点被拆开 ⇒ 旧串出现 0 次 ⇒ 这条变异**根本没跑**，
+    # 却照样计入总数 ⇒ 自报数看着全捕获，实际这条退化没人守。
+    # 跟 M9 同一个道理：锚点锚住的是「这一整段调用序列」，
+    # 不是「某两行恰好相邻」这种偶然排版。语义不变 ——
+    # 变异的仍然是「把 loadFirewallStatus 挪到 loadConfig 后面」。
     ('M6  默认页的数据挪回最后取（开门先是一片空白）',
      APP_JS,
      [("""      await this.loadFirewallStatus();
       await this.loadConfig();
+      await this.loadSpaConfig();
       await this.loadNetworkConfig();""",
        """      await this.loadConfig();
       await this.loadFirewallStatus();
+      await this.loadSpaConfig();
       await this.loadNetworkConfig();""")]),
 
     ('M7  错误提示块被删（查询失败时用户什么都看不到）',

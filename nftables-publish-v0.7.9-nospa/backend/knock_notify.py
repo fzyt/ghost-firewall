@@ -897,6 +897,18 @@ def start_watcher(config_loader):
     return _GLOBAL_NOTIFIER
 
 
+def enqueue_event(scope, src_ip, method='port_knock', raw=''):
+    """模块级入口：投递一次敲门成功事件。
+
+    SPA 单包授权（backend/spa_fwknop.py）不是靠内核日志触发的，
+    它直接调这里走同一套邮件/Webhook 通道。
+    没有全局通知器时（面板还没起监听）静默返回 False。
+    """
+    if _GLOBAL_NOTIFIER is None:
+        return False
+    return _GLOBAL_NOTIFIER.enqueue_event(scope, src_ip, method=method, raw=raw)
+
+
 def get_watcher_status():
     if _GLOBAL_NOTIFIER is None:
         return {

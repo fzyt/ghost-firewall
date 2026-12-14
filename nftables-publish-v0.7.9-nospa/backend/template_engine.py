@@ -35,6 +35,45 @@ _KNOCK_UDP_RE = re.compile(
     r'\$KNOCK3_PORT\s*,\s*\$KNOCK4_PORT\s*\}|\$KNOCK[1-4]_PORT)(?![A-Za-z0-9_])')
 _KNOCK_TCP_PREFIX = 'tcp flags & (fin|syn|rst|ack) == syn tcp dport '
 
+# SPA 单包授权（fwknop 兼容）的放行规则锚点。
+#
+# 为什么在**渲染阶段**注入而不是改模板文件：模板里的锚点行是变异脚本的
+# 改写目标（tests/mutation_check_*.py 靠字符串锚点定位），动模板会打断
+# 那些锚点；而「关掉 SPA 时渲染结果逐字节不变」也要求模板本身不被改。
+#
+# 为什么排在敲门跳转之前：input 链末尾是 drop，SPA 包必须先被 accept
+# 才到得了面板的 UDP 监听端口。
+_SPA_KNOCK_JUMP_RE = re.compile(
+    r'^([ \t]*)meta nfproto ipv4 udp dport \{ \$KNOCK1_PORT, \$KNOCK2_PORT, '
+    r'\$KNOCK3_PORT, \$KNOCK4_PORT \} jump knock\w*$', re.M)
+
+
+def _inject_spa_rule(template, spa_enabled, spa_port):
+    """SPA 开启时，在敲门跳转前插一行限速放行规则。
+
+    关掉时**原样返回** —— 渲染结果必须与改动前逐字节一致。
+    """
+    if str(spa_enabled or '').strip().lower() != 'true':
+        return template
+    try:
+        port = int(str(spa_port).strip())
+    except (TypeError, ValueError):
+        return template
+    if port < 1 or port > 65535:
+        return template
+    rule = ('udp dport %d limit rate 5/second burst 10 packets accept '
+            'comment "spa-fwknop"' % port)
+
+    def _repl(m):
+        # 用 lambda 而不是字符串：re.sub 会把 replacement 里的 \ 反斜杠
+        # 当成转义指令（与本文件第 3 步的注释同源问题）。
+        return '%s%s\n%s' % (m.group(1), rule, m.group(0))
+
+    out, n = _SPA_KNOCK_JUMP_RE.subn(_repl, template, count=1)
+    if not n:
+        print('[WARN] 模板里找不到敲门跳转锚点，SPA 放行规则未注入', flush=True)
+    return out
+
 
 def split_list_elem(raw):
     """把名单元素的中间形态拆成 (ip, timeout_clause)。
@@ -140,6 +179,15 @@ def generate_rules(variables, log_switches, list_elements=None):
     """
     platform = variables.get('PLATFORM', 'openwrt')
     template = load_template(platform)
+
+    # SPA 单包授权：开启时插一行限速放行规则。
+    #
+    # 顺序很关键：必须在 _apply_knock_protocol **之前**注入 ——
+    # TCP 模式会把敲门那行改写成 'tcp flags & ... tcp dport {...}'，
+    # 之后再找锚点就找不到了。而 SPA 这一行是纯 UDP 的，
+    # 不会被敲门协议改写（那条正则只认 $KNOCK 开头的端口）。
+    template = _inject_spa_rule(template, variables.get('SPA_ENABLED'),
+                                variables.get('SPA_PORT'))
 
     # 敲门协议：tcp 时把敲门规则从 UDP 换成 TCP（只匹配纯 SYN）。
     # udp（缺省）时这里是空操作 ⇒ 渲染结果与改动前逐字节一致。

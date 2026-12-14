@@ -192,6 +192,26 @@ function app() {
       webhook_testing: false,
       webhook_test_result: null,
     },
+    spa: {
+      loading: false,
+      saving: false,
+      generating: false,
+      error: '',
+      message: '',
+      enabled: false,
+      port: 62201,
+      allow_ttl: 18000,
+      max_skew: 120,
+      use_source_ip: true,
+      keys_set: false,
+      runtime: null,
+      client_command: '',
+      fwknoprc: '',
+      // 生成密钥那次的明文：只存在内存里，刷新即消失。
+      // 用空对象而不是 null：x-model 会去读 generated.key_b64，
+      // null 会让 Alpine 每次求值都抛 TypeError（页一开就报表达式错误）。
+      generated: { key_b64: '', hmac_key_b64: '', fwknoprc: '', client_command: '' },
+    },
     loading: false,
     saving: false,
     applying: false,
@@ -471,6 +491,7 @@ function app() {
       // 轮完才出现，等于开门先甩一片空白。
       await this.loadFirewallStatus();
       await this.loadConfig();
+      await this.loadSpaConfig();
       await this.loadNetworkConfig();
       await this.loadLanMembers();
       await this.loadInterfaces();
@@ -2241,6 +2262,87 @@ function app() {
         };
       } finally {
         this.dnsPanel.testing = false;
+      }
+    },
+
+    // ── SPA 单包授权（fwknop 兼容）────────────────────────────────
+    async loadSpaConfig() {
+      if (this.spa.loading) return;
+      this.spa.loading = true;
+      try {
+        const r = await api.get('/api/spa/config');
+        const d = unwrap(r) || {};
+        this.spa.enabled = !!d.enabled;
+        this.spa.port = Number(d.port || 62201);
+        this.spa.allow_ttl = Number(d.allow_ttl || 18000);
+        this.spa.max_skew = Number(d.max_skew || 120);
+        this.spa.use_source_ip = d.use_source_ip !== false;
+        this.spa.keys_set = !!d.keys_set;
+        this.spa.runtime = d.runtime || null;
+        this.spa.client_command = d.client_command || '';
+        this.spa.fwknoprc = d.fwknoprc || '';
+      } catch (e) {
+        this.spa.error = e.message || '读取 SPA 配置失败';
+      } finally {
+        this.spa.loading = false;
+      }
+    },
+
+    async saveSpaConfig() {
+      if (this.spa.saving) return;
+      this.spa.saving = true;
+      this.spa.error = '';
+      this.spa.message = '';
+      try {
+        const r = await api.post('/api/spa/config', {
+          enabled: !!this.spa.enabled,
+          port: Number(this.spa.port || 0),
+          allow_ttl: Number(this.spa.allow_ttl || 0),
+          max_skew: Number(this.spa.max_skew || 0),
+          use_source_ip: !!this.spa.use_source_ip,
+        });
+        const d = unwrap(r) || {};
+        this.spa.enabled = !!d.enabled;
+        this.spa.port = Number(d.port || this.spa.port);
+        this.spa.allow_ttl = Number(d.allow_ttl || this.spa.allow_ttl);
+        this.spa.max_skew = Number(d.max_skew || this.spa.max_skew);
+        this.spa.use_source_ip = d.use_source_ip !== false;
+        this.spa.keys_set = !!d.keys_set;
+        this.spa.runtime = d.runtime || this.spa.runtime;
+        this.spa.client_command = d.client_command || this.spa.client_command;
+        this.spa.message = 'SPA 配置已保存（防火墙规则需在「防火墙规则」页点「应用规则」后生效）';
+        this.showToast('SPA 配置已保存', 'success');
+      } catch (e) {
+        this.spa.error = e.message || '保存 SPA 配置失败';
+        this.showToast(this.spa.error, 'error');
+      } finally {
+        this.spa.saving = false;
+      }
+    },
+
+    async generateSpaKeys() {
+      if (this.spa.generating) return;
+      this.spa.generating = true;
+      this.spa.error = '';
+      this.spa.message = '';
+      try {
+        const r = await api.post('/api/spa/generate-keys', {});
+        const d = unwrap(r) || {};
+        // 明文只在这一份响应里出现一次：刷新页面就没了。
+        this.spa.generated = {
+          key_b64: d.key_b64 || '',
+          hmac_key_b64: d.hmac_key_b64 || '',
+          fwknoprc: d.fwknoprc || '',
+          client_command: d.client_command || '',
+        };
+        this.spa.keys_set = true;
+        this.spa.message = d.message || '密钥已生成，请立即复制保存';
+        this.showToast('SPA 密钥已生成', 'success');
+      } catch (e) {
+        this.spa.error = e.message || '生成密钥失败';
+        this.showToast(this.spa.error, 'error');
+      } finally {
+        this.spa.generating = false;
       }
     },
 
