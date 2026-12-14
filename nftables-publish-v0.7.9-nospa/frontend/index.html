@@ -1103,10 +1103,41 @@
                 class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
             </div>
 
+            <!-- DDNS 更新通知：复用上面同一个 Webhook 地址与加签密钥 -->
+            <div class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium">DDNS 更新时发送 Webhook 通知</label>
+                <p class="text-xs text-gray-500">域名解析更新成功后推一条消息（阿里云 DDNS 与通用 ddns-scripts 都会触发）</p>
+              </div>
+              <button type="button" @click="knockNotify.webhook_on_ddns_update = !knockNotify.webhook_on_ddns_update"
+                :class="knockNotify.webhook_on_ddns_update ? 'bg-black' : 'bg-gray-300'"
+                class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+                <span :class="knockNotify.webhook_on_ddns_update ? 'translate-x-5' : 'translate-x-0.5'"
+                  class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+              </button>
+            </div>
+
+            <div x-show="knockNotify.webhook_on_ddns_update" class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium">通知中包含最新 IP</label>
+                <p class="text-xs text-gray-500">关闭后仅通知域名已更新，不发送公网 IP</p>
+              </div>
+              <button type="button" @click="knockNotify.webhook_ddns_include_ip = !knockNotify.webhook_ddns_include_ip"
+                :class="knockNotify.webhook_ddns_include_ip ? 'bg-black' : 'bg-gray-300'"
+                class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+                <span :class="knockNotify.webhook_ddns_include_ip ? 'translate-x-5' : 'translate-x-0.5'"
+                  class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+              </button>
+            </div>
+
             <div class="flex items-center gap-3 flex-wrap">
               <button type="button" @click="testKnockWebhook()" :disabled="knockNotify.webhook_testing"
                 class="px-4 py-2 border border-black rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
                 <span x-text="knockNotify.webhook_testing ? '发送中...' : '发送测试 Webhook'"></span>
+              </button>
+              <button type="button" @click="testDdnsWebhook()" :disabled="knockNotify.webhook_testing"
+                class="px-4 py-2 border border-black rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+                <span x-text="knockNotify.webhook_testing ? '发送中...' : '测试 DDNS 通知'"></span>
               </button>
               <div x-show="knockNotify.webhook_test_result" class="text-xs p-2.5 rounded border"
                 :class="knockNotify.webhook_test_result && knockNotify.webhook_test_result.ok ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-700'"

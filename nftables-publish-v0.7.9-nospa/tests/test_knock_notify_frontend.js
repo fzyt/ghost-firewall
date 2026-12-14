@@ -43,6 +43,13 @@ check('Webhook 平台下拉用 webhook_presets 且带 :key="p.id"',
   INDEX_HTML.includes('x-for="p in knockNotify.webhook_presets" :key="p.id"'));
 check('包含发送测试 Webhook 按钮',
   INDEX_HTML.includes('@click="testKnockWebhook()"'));
+check('包含 DDNS 更新通知开关与「通知中包含最新 IP」子开关',
+  INDEX_HTML.includes('@click="knockNotify.webhook_on_ddns_update = !knockNotify.webhook_on_ddns_update"')
+  && INDEX_HTML.includes('@click="knockNotify.webhook_ddns_include_ip = !knockNotify.webhook_ddns_include_ip"')
+  && INDEX_HTML.includes('x-show="knockNotify.webhook_on_ddns_update"'));
+check('包含测试 DDNS 通知按钮',
+  INDEX_HTML.includes('@click="testDdnsWebhook()"')
+  && INDEX_HTML.includes('测试 DDNS 通知'));
 
 console.log('\n=== 2. 前端逻辑行为测试 ===');
 const calls = [];
@@ -125,6 +132,10 @@ app.showToast = () => {};
     && app.knockNotify.webhook_url === ''
     && app.knockNotify.webhook_secret === '');
 
+  check('loadKnockNotify 填充 DDNS 通知两个开关（后端没给时回落默认值）',
+    app.knockNotify.webhook_on_ddns_update === false
+    && app.knockNotify.webhook_ddns_include_ip === true);
+
   app.applySmtpPreset({ smtp_host: 'smtp.163.com', smtp_port: 465, smtp_security: 'ssl' });
   check('applySmtpPreset 正确切换预设服务器',
     app.knockNotify.smtp_host === 'smtp.163.com' && app.knockNotify.smtp_port === 465);
@@ -179,6 +190,14 @@ app.showToast = () => {};
     && app.knockNotify.webhook_secret === ''
     && app.knockNotify.webhook_url_masked === 'https://oapi.dingtalk.com/***');
 
+  app.knockNotify.webhook_on_ddns_update = true;
+  app.knockNotify.webhook_ddns_include_ip = false;
+  await app.saveKnockNotify();
+  check('saveKnockNotify 提交 DDNS 通知两个开关',
+    calls.some(c => c.method === 'POST' && c.url === '/api/knock-notify/config'
+      && c.body && c.body.webhook_on_ddns_update === true
+      && c.body.webhook_ddns_include_ip === false));
+
   mockResponses['POST /api/knock-notify/test-webhook'] = {
     body: { success: true, data: { type: 'dingtalk', status: 200 } },
   };
@@ -191,6 +210,15 @@ app.showToast = () => {};
     && app.knockNotify.webhook_test_result
     && app.knockNotify.webhook_test_result.ok === true
     && app.knockNotify.webhook_test_result.message.includes('dingtalk'));
+
+  await app.testDdnsWebhook();
+  check('testDdnsWebhook 以 event_type=ddns 调测试端点',
+    calls.some(c => c.method === 'POST' && c.url === '/api/knock-notify/test-webhook'
+      && c.body && c.body.event_type === 'ddns'
+      && c.body.webhook_ddns_include_ip === false)
+    && app.knockNotify.webhook_test_result
+    && app.knockNotify.webhook_test_result.ok === true
+    && app.knockNotify.webhook_test_result.message.includes('已隐藏 IP'));
 
   console.log(`\n合计: ✅ ${pass}   ❌ ${fail}`);
   process.exit(fail === 0 ? 0 : 1);

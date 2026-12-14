@@ -191,6 +191,8 @@ function app() {
       webhook_presets: [],
       webhook_testing: false,
       webhook_test_result: null,
+      webhook_on_ddns_update: false,
+      webhook_ddns_include_ip: true,
     },
     spa: {
       loading: false,
@@ -2375,6 +2377,8 @@ function app() {
         this.knockNotify.webhook_url_masked = d.webhook_url_masked || '';
         this.knockNotify.webhook_secret_set = !!d.webhook_secret_set;
         this.knockNotify.webhook_presets = d.webhook_presets || [];
+        this.knockNotify.webhook_on_ddns_update = !!d.webhook_on_ddns_update;
+        this.knockNotify.webhook_ddns_include_ip = d.webhook_ddns_include_ip !== false;
         this.knockNotify.loaded = true;
       } catch (e) {
         this.knockNotify.error = e.message || '加载邮件通知配置失败';
@@ -2407,6 +2411,8 @@ function app() {
           clear_password: !!this.knockNotify.clear_password,
           webhook_enabled: !!this.knockNotify.webhook_enabled,
           webhook_type: this.knockNotify.webhook_type || 'generic',
+          webhook_on_ddns_update: !!this.knockNotify.webhook_on_ddns_update,
+          webhook_ddns_include_ip: this.knockNotify.webhook_ddns_include_ip !== false,
         };
         if ((this.knockNotify.smtp_password || '').trim()) {
           payload.smtp_password = this.knockNotify.smtp_password.trim();
@@ -2469,6 +2475,42 @@ function app() {
         this.showToast(this.knockNotify.testResult.message, 'error');
       } finally {
         this.knockNotify.testing = false;
+      }
+    },
+
+    // 发一条模拟的 DDNS 更新通知，方便当场看「含 IP / 隐藏 IP」效果。
+    async testDdnsWebhook() {
+      if (this.knockNotify.webhook_testing) return;
+      this.knockNotify.webhook_testing = true;
+      this.knockNotify.webhook_test_result = null;
+      this.knockNotify.error = '';
+      try {
+        const payload = {
+          event_type: 'ddns',
+          webhook_type: this.knockNotify.webhook_type || 'generic',
+          webhook_url: (this.knockNotify.webhook_url || '').trim(),
+          webhook_ddns_include_ip: this.knockNotify.webhook_ddns_include_ip !== false,
+        };
+        if ((this.knockNotify.webhook_secret || '').trim()) {
+          payload.webhook_secret = this.knockNotify.webhook_secret.trim();
+        }
+        const r = await api.post('/api/knock-notify/test-webhook', payload);
+        const d = unwrap(r) || {};
+        this.knockNotify.webhook_test_result = {
+          ok: true,
+          message: '测试 DDNS 通知已发送（' + (d.type || payload.webhook_type)
+            + '，HTTP ' + (d.status || 200)
+            + (d.ip_included ? '，含 IP' : '，已隐藏 IP') + '）',
+        };
+        this.showToast(this.knockNotify.webhook_test_result.message, 'success');
+      } catch (e) {
+        this.knockNotify.webhook_test_result = {
+          ok: false,
+          message: e.message || '发送测试 DDNS 通知失败',
+        };
+        this.showToast(this.knockNotify.webhook_test_result.message, 'error');
+      } finally {
+        this.knockNotify.webhook_testing = false;
       }
     },
 

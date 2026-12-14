@@ -7420,6 +7420,22 @@ def _log(msg):
         pass
 
 
+def _notify_ddns_webhook(domain, rr, rtype, new_ip, old_ip, action):
+    """把 DDNS 更新事件推给面板的 Webhook 通道。
+
+    失败只记日志 —— 通知是附加功能，绝不能让 DDNS 脚本因为它中断。
+    """
+    try:
+        backend_dir = "/opt/nftables-web-v2/backend"
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        import knock_notify
+        knock_notify.notify_ddns_updated(domain, rr, rtype, new_ip=new_ip,
+                                         old_ip=old_ip, action=action)
+    except Exception as e:
+        _log("Webhook 通知失败（已忽略）：%s: %s" % (type(e).__name__, e))
+
+
 def _sign(params, secret):
     qs = "&".join(f"{urllib.parse.quote(str(k), safe='')}={urllib.parse.quote(str(v), safe='')}" for k, v in sorted(params.items()))
     sts = "GET&" + urllib.parse.quote("/", safe='') + "&" + urllib.parse.quote(qs, safe='')
@@ -7626,6 +7642,7 @@ try:
             if not matched:
                 _api("AddDomainRecord", ak_id, ak_secret, region,
                      {"DomainName": domain, "RR": rr, "Type": rtype, "Value": value})
+                _notify_ddns_webhook(domain, rr, rtype, value, "", "add")
                 _log("新增 %s.%s = %s" % (rr, rtype, value))
                 continue
 
@@ -7654,6 +7671,7 @@ try:
                 if target.get("Line"):
                     params["Line"] = str(target.get("Line"))
                 _api("UpdateDomainRecord", ak_id, ak_secret, region, params)
+                _notify_ddns_webhook(domain, rr, rtype, value, target.get("Value", ""), "update")
                 _log("更新 %s.%s = %s（记录ID %s，原值 %s）"
                      % (rr, rtype, value, target.get("RecordId"), target.get("Value")))
             if len(matched) > 1:
@@ -7879,6 +7897,20 @@ def _fetch_public_ipv4():
     return None
 
 
+def _ddns_notify_webhook(domain, rr, rtype, new_ip, old_ip, action):
+    """DDNS 更新成功后发一条 Webhook 通知。
+
+    通知是附加功能：没配开关、没配地址、发送失败都只记日志，
+    **绝不影响 DDNS 主流程的返回值**。
+    """
+    try:
+        knock_notify.notify_ddns_updated(
+            domain, rr, rtype, new_ip=new_ip, old_ip=old_ip,
+            action=action, config=load_config())
+    except Exception as e:
+        print(f'[WARN] DDNS Webhook 通知失败（不影响 DDNS）: {type(e).__name__}: {e}', flush=True)
+
+
 def _aliyun_ddns_update(config, rr, rtype, value, record_id=None):
     """通过阿里云 API 更新单条 DNS 记录（原地更新，RecordId 不变）
 
@@ -7932,6 +7964,7 @@ def _aliyun_ddns_update(config, rr, rtype, value, record_id=None):
             "Type": rtype,
             "Value": value,
         })
+        _ddns_notify_webhook(domain, rr, rtype, value, '', 'add')
         return {"success": True, "message": f"记录 {rr}.{rtype} 不存在，已新增为 {value}"}
 
     norm_value = _ddns_norm_value(value)
@@ -7962,6 +7995,7 @@ def _aliyun_ddns_update(config, rr, rtype, value, record_id=None):
     if target.get('Line'):
         params["Line"] = str(target.get('Line'))
     _aliyun_api("UpdateDomainRecord", ak_id, ak_secret, region, params)
+    _ddns_notify_webhook(domain, rr, rtype, value, target.get('Value', ''), 'update')
     message = f"记录 {rr}.{rtype} 已更新为 {value}（记录 ID 不变）"
     if len(matched) > 1:
         message += (f"；同 RR+Type 有 {len(matched)} 条记录，"

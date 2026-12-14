@@ -60,6 +60,11 @@ DEFAULT_NOTIFY_CONFIG = {
     'cooldown_seconds': 60,
     'webhook_enabled': False,
     'webhook_type': 'generic',  # generic | dingtalk | feishu | wecom | bark
+    # DDNS 更新成功时也发一条 Webhook（与敲门通知共用同一个地址与加签密钥）。
+    'webhook_on_ddns_update': False,
+    # DDNS 通知里带不带最新 IP。False = 严格隐私模式：
+    # 序列化后的负载里**绝不出现**新旧 IP 明文。
+    'webhook_ddns_include_ip': True,
 }
 
 SMTP_PRESETS = [
@@ -127,11 +132,37 @@ WEBHOOK_PRESETS = [
 
 WEBHOOK_TIMEOUT = 10
 
+# DDNS 更新的日志冷却：同一条记录在这个窗口内只通知一次。
+#
+# 为什么需要它：ddns-scripts 一轮更新常常打**好几行**日志
+#（"Update successful" 一行、"Registered IP" 又一行）⇒ 不冷却就是
+# 一次更新发好几条消息，把群里刷爆。
+DDNS_NOTIFY_COOLDOWN = 300
+
+# 面板配置文件路径（cron 脚本自己读配置时用）。
+# 环境变量可覆盖，方便单测。
+FIREWALL_CONFIG_PATH = os.environ.get(
+    'NFTWEB_CONFIG_FILE', '/etc/nftables/nftables-web-config.json')
+
 _HOST_RE = re.compile(r'^[A-Za-z0-9]([A-Za-z0-9\-\.]*[A-Za-z0-9])?$')
 _EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$')
 _KNOCK_LOG_RE = re.compile(
     r'\[(WAN|LAN)-KNOCK4-SUCCEED\].*?\bSRC=([0-9A-Fa-f:.]+)'
 )
+
+# 通用 ddns-scripts（OpenWrt）的更新成功日志。
+#
+# 为什么自己解析而不依赖某个固定格式：ddns-scripts 的日志措辞随版本变，
+# 常见的有 "Update successful" / "Registered IP" 两种，成功与否的关键词
+# 比字段顺序稳定得多。
+_DDNS_LOG_MARKS = ('update successful', 'registered ip')
+_DDNS_NAME = r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+_DDNS_IP_KV_RE = re.compile(
+    r'\b(?:ip|address)\s*[:=]?\s*(\d{1,3}(?:\.\d{1,3}){3})\b', re.I)
+_DDNS_IP_RE = re.compile(r'\b(\d{1,3}(?:\.\d{1,3}){3})\b')
+_DDNS_DOMAIN_KV_RE = re.compile(
+    r'\b(?:for|hostname|domain|host)\s*[:=]?\s*((?:%s\.)+[A-Za-z]{2,})' % _DDNS_NAME, re.I)
+_DDNS_DOMAIN_RE = re.compile(r'\b((?:%s\.)+[A-Za-z]{2,})' % _DDNS_NAME)
 
 
 class KnockNotifyError(Exception):
@@ -376,6 +407,11 @@ def validate_notify_config(raw, password_available=False, webhook_url_available=
     if webhook_enabled and not (raw_url or webhook_url_available):
         raise KnockNotifyError('启用 Webhook 通知时必须填写 Webhook 地址')
 
+    # DDNS 更新通知的两个开关。
+    # 独立于 webhook_enabled：敲门通知开着不代表要发 DDNS 通知。
+    webhook_on_ddns_update = bool(raw.get('webhook_on_ddns_update', False))
+    webhook_ddns_include_ip = bool(raw.get('webhook_ddns_include_ip', True))
+
     return {
         'enabled': enabled,
         'wan_only': wan_only,
@@ -387,6 +423,8 @@ def validate_notify_config(raw, password_available=False, webhook_url_available=
         'cooldown_seconds': cooldown,
         'webhook_enabled': webhook_enabled,
         'webhook_type': webhook_type,
+        'webhook_on_ddns_update': webhook_on_ddns_update,
+        'webhook_ddns_include_ip': webhook_ddns_include_ip,
     }
 
 
@@ -575,10 +613,12 @@ def _http_error_body(e):
         return ''
 
 
-def send_webhook(url, webhook_type, event, secret='', host='', timeout=WEBHOOK_TIMEOUT):
-    """发送 Webhook 通知（标准库 urllib）。失败抛 KnockNotifyError。"""
+def _post_webhook_json(url, payload, query=None, timeout=WEBHOOK_TIMEOUT):
+    """把一个 JSON 负载 POST 到 Webhook 地址。失败抛 KnockNotifyError。
+
+    敲门通知与 DDNS 通知共用这一段发送逻辑（签名、URL 校验、超时都一样）。
+    """
     target = validate_webhook_url(url)
-    payload, query = build_webhook_request(webhook_type, event, secret=secret, host=host)
     full_url = target
     if query:
         sep = '&' if urllib.parse.urlsplit(target).query else '?'
@@ -597,6 +637,181 @@ def send_webhook(url, webhook_type, event, secret='', host='', timeout=WEBHOOK_T
     if status < 200 or status >= 300:
         raise KnockNotifyError('Webhook 返回 HTTP %s' % status)
     return {'status': status, 'response': body[:512]}
+
+
+def send_webhook(url, webhook_type, event, secret='', host='', timeout=WEBHOOK_TIMEOUT):
+    """发送 Webhook 通知（标准库 urllib）。失败抛 KnockNotifyError。"""
+    payload, query = build_webhook_request(webhook_type, event, secret=secret, host=host)
+    return _post_webhook_json(url, payload, query, timeout=timeout)
+
+
+# ── DDNS 更新通知 ──────────────────────────────────────────────
+
+def build_ddns_webhook_payload(webhook_type, domain, rr, rtype, new_ip='', old_ip='',
+                                action='update', include_ip=True, timestamp=None,
+                                hostname=None, secret=''):
+    """构造 DDNS 更新通知的 Webhook 负载，返回 (payload, query)。
+
+    include_ip=False 是**严格隐私模式**：序列化后的负载里**绝对不能**出现
+    新旧 IP 明文 —— 只说「域名已更新」，连 IP 这个词都不带具体地址。
+
+    secret 给了就按钉钉/飞书规范加签（钉钉进查询参数，飞书进 JSON body），
+    与敲门通知完全一致。
+    """
+    wtype = str(webhook_type or 'generic').strip().lower()
+    domain = str(domain or '').strip()
+    rr = str(rr or '').strip()
+    rtype = str(rtype or '').strip()
+    act = str(action or 'update').strip().lower()
+    action = 'add' if act in ('add', 'create', 'new') else 'update'
+    new_ip = str(new_ip or '').strip()
+    old_ip = str(old_ip or '').strip()
+    include_ip = bool(include_ip)
+    ts = str(timestamp or datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    host = str(hostname or '')
+
+    # rr 为空或 '@' 时就是域名本身
+    fqdn = domain if rr in ('', '@') else '%s.%s' % (rr, domain)
+
+    title = 'DDNS 更新通知'
+    lines = []
+    if include_ip:
+        lines.append('域名 %s（%s 记录）DDNS 已更新。' % (fqdn, rtype))
+        lines.append('时间：%s' % ts)
+        if new_ip:
+            if old_ip:
+                lines.append('IP 变化：%s -> %s' % (old_ip, new_ip))
+            else:
+                lines.append('最新 IP：%s' % new_ip)
+        if host:
+            lines.append('设备：%s' % host)
+    else:
+        lines.append('域名 %s（%s 记录）DDNS 已更新（已按配置隐藏 IP）。' % (fqdn, rtype))
+        lines.append('时间：%s' % ts)
+        if host:
+            lines.append('设备：%s' % host)
+    message = '\n'.join(lines)
+
+    if wtype == 'dingtalk':
+        payload = {
+            'msgtype': 'markdown',
+            'markdown': {'title': title, 'text': '#### %s\n\n%s' % (title, message)},
+        }
+        query = {}
+        if secret:
+            ts_ms = str(int(time.time() * 1000))
+            query = {'timestamp': ts_ms, 'sign': _dingtalk_sign(ts_ms, secret)}
+        return payload, query
+
+    if wtype == 'feishu':
+        payload = {'msg_type': 'text', 'content': {'text': message}}
+        if secret:
+            ts_s = str(int(time.time()))
+            payload['timestamp'] = ts_s
+            payload['sign'] = _feishu_sign(ts_s, secret)
+        return payload, {}
+
+    if wtype == 'wecom':
+        return {'msgtype': 'markdown', 'markdown': {'content': message}}, {}
+
+    if wtype == 'bark':
+        return {'title': title, 'body': message, 'group': 'GhostFirewall'}, {}
+
+    payload = {
+        'event': 'ddns_update',
+        'action': action,
+        'domain': domain,
+        'rr': rr,
+        'fqdn': fqdn,
+        'record_type': rtype,
+        'ip_included': include_ip,
+        'timestamp': ts,
+        'host': host,
+        'message': message,
+    }
+    if include_ip:
+        payload['ip'] = new_ip
+        payload['old_ip'] = old_ip
+    return payload, {}
+
+
+def _split_notify_config(config):
+    """拆出 (通知设置, 路由器 IP)。
+
+    既接受**完整防火墙配置**（含 knock_notify 段），也接受**通知配置本身** ——
+    面板拿得到整份配置，cron 脚本与单测往往只有通知那一段。
+    """
+    cfg = config if isinstance(config, dict) else {}
+    if isinstance(cfg.get('knock_notify'), dict):
+        return merge_notify_config(cfg), str(cfg.get('router_ip4') or '')
+    return merge_notify_config({'knock_notify': cfg}), ''
+
+
+def _load_firewall_config(path=None):
+    """只读加载面板配置文件。读不到就用空配置（通知按「没开」处理）。"""
+    p = path or os.environ.get('NFTWEB_CONFIG_FILE', FIREWALL_CONFIG_PATH)
+    try:
+        with open(p, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def send_ddns_webhook(config, domain, rr, rtype, new_ip='', old_ip='', action='update',
+                       secret_path=None, force=False):
+    """发一条 DDNS 更新 Webhook。返回 (ok, msg)。
+
+    三个条件缺一不可：webhook_enabled、webhook_on_ddns_update、已保存地址。
+    任何一条不满足就静默跳过（(False, 'disabled')）—— 通知是附加功能，
+    不能因为它没配好就打断 DDNS 本身。
+
+    force=True 时跳过两个开关判断（给测试接口用），地址仍然必须有。
+    """
+    settings, router_ip = _split_notify_config(config)
+    if not force:
+        if not settings.get('webhook_enabled'):
+            return (False, 'disabled')
+        if not settings.get('webhook_on_ddns_update'):
+            return (False, 'disabled')
+    stored = read_webhook_config(secret_path=secret_path)
+    url = str(stored.get('url') or '').strip()
+    if not url:
+        return (False, 'disabled')
+    include_ip = bool(settings.get('webhook_ddns_include_ip', True))
+    payload, query = build_ddns_webhook_payload(
+        settings.get('webhook_type', 'generic'), domain, rr, rtype,
+        new_ip=new_ip, old_ip=old_ip, action=action, include_ip=include_ip,
+        hostname=router_ip, secret=stored.get('secret', ''))
+    try:
+        result = _post_webhook_json(url, payload, query)
+    except KnockNotifyError as e:
+        return (False, str(e))
+    return (True, 'sent status=%s' % result.get('status'))
+
+
+def notify_ddns_updated(domain, rr, rtype, new_ip='', old_ip='', action='update',
+                        config=None, force=False):
+    """DDNS 更新成功的**统一**通知入口。
+
+    面板手动触发（_aliyun_ddns_update）、cron 脚本、通用 ddns-scripts 日志监听
+    三条路径都调这里 —— 开关、隐私模式、加签只有这一份实现。
+
+    config 不传就自己只读加载面板配置文件（环境变量 NFTWEB_CONFIG_FILE 可覆盖路径）。
+    **绝不抛异常**：通知失败绝不能影响 DDNS 本身。
+    """
+    try:
+        cfg = config if isinstance(config, dict) else _load_firewall_config()
+        settings, _ = _split_notify_config(cfg)
+        if not force and not (settings.get('webhook_enabled')
+                               and settings.get('webhook_on_ddns_update')):
+            return (False, 'disabled')
+        return send_ddns_webhook(cfg, domain, rr, rtype, new_ip=new_ip,
+                                 old_ip=old_ip, action=action, force=force)
+    except Exception as e:
+        print('[WARN] DDNS Webhook 通知失败（已忽略，不影响 DDNS）: %s: %s'
+              % (type(e).__name__, e), flush=True)
+        return (False, 'error: %s' % e)
 
 
 # ── 内核敲门成功日志解析 ──────────────────────────────────────
@@ -623,20 +838,70 @@ def parse_knock_log_line(line):
     }
 
 
+def parse_ddns_log_line(line):
+    """解析一条 ddns-scripts 日志；命中「更新成功」返回事件 dict，否则 None。
+
+    兼容几种常见措辞：
+      · "ddns: Update successful, hostname: home.example.com, ip: 1.2.3.4"
+      · "ddns-scripts: Registered IP 1.2.3.4 for home.example.com"
+      · "ddns: Update successful: home.example.com -> 1.2.3.4"
+
+    域名或 IP 解析不出来就返回 None —— 宁可漏一条通知，也不发一条没域名的消息。
+    """
+    if not line:
+        return None
+    low = str(line).lower()
+    if 'ddns' not in low:
+        return None
+    if not any(mark in low for mark in _DDNS_LOG_MARKS):
+        return None
+
+    ip = ''
+    m = _DDNS_IP_KV_RE.search(line) or _DDNS_IP_RE.search(line)
+    if m:
+        try:
+            ip = str(ipaddress.ip_address(m.group(1)))
+        except ValueError:
+            ip = ''
+
+    fqdn = ''
+    m = _DDNS_DOMAIN_KV_RE.search(line)
+    if m:
+        fqdn = m.group(1)
+    else:
+        for cand in _DDNS_DOMAIN_RE.findall(line):
+            if ip and cand == ip:
+                continue
+            fqdn = cand
+            break
+    if not fqdn:
+        return None
+    return {
+        'domain': fqdn,
+        # 日志里给的是完整域名，拆不出 rr —— 这里如实留空
+        'rr': '',
+        'rtype': 'A',
+        'ip': ip,
+        'raw': str(line).strip()[:200],
+    }
+
+
 # ── 异步通知器与 logread -f 守护线程 ──────────────────────────
 
 class KnockNotifier:
     """监听敲门成功事件并按冷却窗口异步发送邮件。"""
 
     def __init__(self, config_loader, sender=None, secret_path=None,
-                 webhook_sender=None, webhook_secret_path=None):
+                 webhook_sender=None, webhook_secret_path=None, ddns_sender=None):
         self._config_loader = config_loader
         self._sender = sender or send_email
         self._secret_path = secret_path
         self._webhook_sender = webhook_sender or send_webhook
         self._webhook_secret_path = webhook_secret_path
+        self._ddns_sender = ddns_sender or send_ddns_webhook
         self._lock = threading.Lock()
         self._last_notified = {}  # (scope, src_ip) -> monotonic ts
+        self._last_ddns = {}  # 域名 -> monotonic ts（DDNS 日志冷却）
         self._queue = queue.Queue(maxsize=32)
         self._webhook_queue = queue.Queue(maxsize=32)
         self._stop = threading.Event()
@@ -674,7 +939,8 @@ class KnockNotifier:
         """处理一行日志。若成功入队返回 True，否则返回 False。"""
         event = parse_knock_log_line(line)
         if not event:
-            return False
+            # 不是敲门日志 ⇒ 看看是不是 DDNS 更新（通用 ddns-scripts）
+            return self.handle_ddns_log_line(line, now=now)
         try:
             cfg = self._config_loader() or {}
         except Exception:
@@ -683,6 +949,47 @@ class KnockNotifier:
         if not self.should_notify(event, settings, now=now):
             return False
         return self._dispatch(event, settings, cfg)
+
+    def handle_ddns_log_line(self, line, now=None):
+        """ddns-scripts 的「更新成功」日志 → 发一条 DDNS Webhook 通知。
+
+        独立于敲门通知：只看 webhook_enabled + webhook_on_ddns_update 两个开关。
+        带冷却（DDNS_NOTIFY_COOLDOWN）—— 一轮更新常常打好几行日志，
+        不冷却就是一次更新发好几条消息。
+
+        ⚠ 云服务器上日志源是 journalctl -k（只看内核日志），dds-scripts 的
+        用户态日志进不来 ⇒ 那台机器靠阿里云 cron 脚本那条路径通知。
+        """
+        event = parse_ddns_log_line(line)
+        if not event:
+            return False
+        try:
+            cfg = self._config_loader() or {}
+        except Exception:
+            return False
+        settings = merge_notify_config(cfg)
+        if not (settings.get('webhook_enabled')
+                and settings.get('webhook_on_ddns_update')):
+            return False
+        key = event.get('domain', '')
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            prev = self._last_ddns.get(key)
+            if prev is not None and (ts - prev) < DDNS_NOTIFY_COOLDOWN:
+                return False
+            self._last_ddns[key] = ts
+        try:
+            ok, msg = self._ddns_sender(
+                cfg, event.get('domain', ''), event.get('rr', ''),
+                event.get('rtype', 'A'), new_ip=event.get('ip', ''),
+                old_ip='', action='update',
+                secret_path=self._webhook_secret_path)
+        except Exception as e:
+            print('[WARN] DDNS Webhook 发送失败: %s' % e, flush=True)
+            return False
+        if not ok:
+            print('[WARN] DDNS Webhook 未发送: %s' % msg, flush=True)
+        return bool(ok)
 
     def _dispatch(self, event, settings, cfg):
         """投递给已启用的通道。
@@ -1019,7 +1326,12 @@ def send_test_email(cfg, override=None, secret_path=None):
 
 
 def send_test_webhook(cfg, override=None, secret_path=None):
-    """发送测试 Webhook，支持未保存前直接拿表单值测试。"""
+    """发送测试 Webhook，支持未保存前直接拿表单值测试。
+
+    event_type='ddns' 时发一条**模拟的 DDNS 更新**消息（域名 example.com、
+    RR=home、A 记录），含不含 IP 随 webhook_ddns_include_ip ——
+    用户当场就能看到「含 IP / 隐藏 IP」两种效果。
+    """
     stored = read_webhook_config(secret_path=secret_path)
     raw = override if isinstance(override, dict) else {}
 
@@ -1033,6 +1345,27 @@ def send_test_webhook(cfg, override=None, secret_path=None):
     secret = str(raw.get('webhook_secret') or stored.get('secret') or '').strip()
 
     now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+    event_type = str(raw.get('event_type') or 'knock').strip().lower()
+    if event_type == 'ddns':
+        settings, _ = _split_notify_config(cfg)
+        include_ip = bool(raw.get('webhook_ddns_include_ip',
+                                  settings.get('webhook_ddns_include_ip', True)))
+        payload, query = build_ddns_webhook_payload(
+            wtype, 'example.com', 'home', 'A',
+            new_ip='203.0.113.10', old_ip='203.0.113.9',
+            action='update', include_ip=include_ip, timestamp=now_str,
+            hostname=(cfg or {}).get('router_ip4', ''), secret=secret)
+        result = _post_webhook_json(url, payload, query)
+        return {
+            'type': wtype,
+            'event': 'ddns_update',
+            'ip_included': include_ip,
+            'url_masked': mask_webhook_url(url),
+            'status': result.get('status'),
+            'time': now_str,
+        }
+
     event = {
         'scope': 'TEST',
         'src_ip': '0.0.0.0',

@@ -244,6 +244,10 @@ EXPECT = {
     # Bark 设备…），真机 e2e 默认档点下去会污染真实群 ⇒ 破坏性档。
     # 中文标签「发送测试 Webhook」没有破坏性关键词 ⇒ 判据靠**英文动作名**。
     'testKnockWebhook':   ('des', '发送测试 Webhook'),
+    # testDdnsWebhook 会真的往**外部**地址发一条模拟的 DDNS 更新消息
+    # （钉钉群 / 飞书群 / Bark 设备…），同 testKnockWebhook ⇒ 破坏性档。
+    # 中文标签「测试 DDNS 通知」没有破坏性关键词 ⇒ 判据靠**英文动作名**。
+    'testDdnsWebhook':    ('des', '测试 DDNS 通知'),
     # SPA 单包授权（2026-12-15 新增）。
     # saveSpaConfig 会改配置并让监听线程重绑 UDP 端口；
     # generateSpaKeys 会**轮换密钥** —— 旧密钥立刻失效，已配好的客户端全部要重配

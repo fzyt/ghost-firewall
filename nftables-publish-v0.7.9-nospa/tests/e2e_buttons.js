@@ -78,13 +78,19 @@ const ONLY_PAGE = (process.argv.find(a => a.startsWith('--page=')) || '').split(
 // ⇒ 两个都归破坏性档，默认档必须跳过，要显式 --destructive。
 // 中文标签与英文动作名都写，理由同上面几条。
 //
+// 2026-12-15 新增（DDNS 更新的 Webhook 通知）：
+//   testDdnsWebhook() 标签「测试 DDNS 通知」 → 真的往**外部**地址发一条
+//   模拟的 DDNS 更新消息（同 testKnockWebhook，会污染真实群）。
+//   ⇒ 归破坏性档，默认档必须跳过，要显式 --destructive。
+//   中文标签「测试 DDNS 通知」不含任何破坏性关键词 ⇒ 只能靠英文动作名兜。
+//
 // 2026-12-14 新增（敲门成功通知的 Webhook 通道）：
 //   testKnockWebhook() 标签「发送测试 Webhook」 → 真的往**外部**地址发一条
 //   测试消息（钉钉群 / 飞书群 / Bark 设备…）。它不改本机状态，但会把消息发到
 //   真人看得到的群里 ⇒ 真机 e2e 一键点下去会污染真实群。
 //   ⇒ 归破坏性档，默认档必须跳过，要显式 --destructive。
 //   中文标签「发送测试 Webhook」不含任何破坏性关键词 ⇒ 只能靠英文动作名兜。
-const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist|saveDnsUpstream|addCustomLocalDomain|deleteCustomLocalDomain|saveDhcpDns|saveKnockNotify|testKnockWebhook|saveSpaConfig|generateSpaKeys|保存 SPA 配置|生成新密钥)/i;
+const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist|saveDnsUpstream|addCustomLocalDomain|deleteCustomLocalDomain|saveDhcpDns|saveKnockNotify|testKnockWebhook|testDdnsWebhook|saveSpaConfig|generateSpaKeys|保存 SPA 配置|生成新密钥)/i;
 
 // 基础设施级操作：会改网络/系统自身状态。
 //
