@@ -151,6 +151,7 @@
         <template x-for="item in navItems" :key="item.id">
           <button @click="currentNav = item.id; if (item.id === 'ddns') loadDdns(); if (item.id === 'syslog') loadSystemLogs(); if (item.id === 'lists') loadLists(); if (item.id === 'firewall-status') loadFirewallStatus(); if (item.id === 'system-info') loadDeviceInfo(); if (item.id === 'reverse-proxy') loadReverseProxy(); if (item.id === 'visitors') loadVisitors(); if (item.id === 'dns-lan') loadDnsConfig(); if (item.id === 'knock') loadKnockNotify();"
             :class="currentNav === item.id ? 'is-active' : ''"
+            x-show="!item.openwrtOnly || !isLinuxServer()"
             class="nf-navitem">
             <span class="nf-navitem__dot" aria-hidden="true"></span>
             <span x-text="item.label"></span>
@@ -1165,7 +1166,8 @@
         </div>
 
         <!-- LuCI 80/443 开关 -->
-        <div class="bg-gray-50 border rounded-lg p-5 mb-6">
+        <!-- 云服务器上没有 LuCI（那是 OpenWrt 自带的管理界面），整个区块隐藏。 -->
+        <div x-show="!isLinuxServer()" class="bg-gray-50 border rounded-lg p-5 mb-6">
           <!-- 和认证网关同一个病：配置说一套、系统做另一套、没人收敛。
                luci_enabled=False 而 80/443 照常在听，.224 上真的发生过，
                当时面板显示「已关闭」，LuCI 却好好开着。 -->
@@ -1190,6 +1192,30 @@
               </span>
             </span>
           </label>
+        </div>
+        <!-- 云服务器 SSH 放行（仅 Linux 云服务器可见） -->
+        <!--
+          云服务器上没有「内网」这回事：SSH 要么直放，要么靠敲门/白名单进。
+          两个值写进同一份 config.json（server_ssh_open / server_ssh_port），
+          后端按 1-65535 校验端口；留空或填 0 = 不直放。
+        -->
+        <div x-show="isLinuxServer()" class="bg-gray-50 border rounded-lg p-5 mb-6">
+          <h2 class="text-sm font-semibold mb-3">云服务器 SSH 放行</h2>
+          <label class="flex items-start gap-3 cursor-pointer">
+            <input type="checkbox" x-model="config.server_ssh_open" class="mt-1">
+            <span>
+              <span class="block text-sm font-medium">直接放行 SSH 端口</span>
+              <span class="text-xs text-gray-400">
+                打开后防火墙规则直接放行 SSH 端口；关掉则只允许敲门成功或白名单来源访问 SSH。
+              </span>
+            </span>
+          </label>
+          <div class="mt-4">
+            <label class="block text-sm font-medium mb-1">SSH 端口</label>
+            <input type="number" x-model="config.server_ssh_port" min="1" max="65535" placeholder="22"
+              class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+            <p class="text-xs text-gray-400 mt-1">端口留空或填 0 时不直放 —— 仅允许敲门/白名单访问 SSH。</p>
+          </div>
         </div>
         <button @click="config.access_mode === 'trusted' && !confirm('⚠️ 保存后，只有信任IP（' + (config.trusted_ip4 || config.trusted_ip6 || '未设置') + '）可以访问此管理页面，其他设备将被拒绝访问。确定继续？') ? null : saveConfig()" :disabled="saving"          class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
           <span x-text="saving ? '保存中...' : '保存配置'"></span>

@@ -7,6 +7,7 @@ import device_info
 import dhcp_hosts
 import dns_config
 import knock_notify
+import platform_mode
 
 # ======================= 认证配置 =======================
 AUTH_PASSWORD_FILE = os.environ.get(
@@ -661,6 +662,7 @@ def _panel_allowed_networks():
     """
     degraded = False
     stamp = None
+    _cfg = None
     try:
         stamp = os.stat(CONFIG_PATH).st_mtime_ns
     except OSError:
@@ -689,6 +691,7 @@ def _panel_allowed_networks():
             return _NETS_CACHE['nets']
         try:
             cfg = load_config()
+            _cfg = cfg
             bad, err = _config_corrupted()
             if bad:
                 degraded = True
@@ -718,6 +721,18 @@ def _panel_allowed_networks():
             for n in extra:
                 if n not in nets:
                     nets.append(n)
+    # 云服务器模式：并入本机回环 127.0.0.1/32
+    #
+    # 为什么：云主机上面板默认绑 0.0.0.0（对外可达），而云服务器没有
+    # 「内网网段」这回事 —— 探测到的 lan_subnet4 往往是 10.x/172.x 私网段，
+    # 管理员从公网根本不在里面。回环是唯一稳定的带外通道
+    # （SSH 隧道 / 本机 curl 都能进面板）。
+    #
+    # 降级（配置读不出来）时 _cfg 为 None ⇒ 只认环境变量里的平台标记。
+    if platform_mode.is_linux_server(_cfg):
+        _loopback = ipaddress.ip_network('127.0.0.1/32')
+        if _loopback not in nets:
+            nets.append(_loopback)
     if stamp is None:
         # 配置不存在 ⇒ 不写缓存（见上面 stamp is not None 的说明）
         _NETS_CACHE.update(path=None, mtime=None, nets=None)
@@ -1063,6 +1078,18 @@ DEFAULT_CONFIG = {
     # 不是本项目的反代（本项目在 8443）。个人宽带用不上 LuCI，默认关掉，
     # 需要时从面板重新打开。部署时 setup.sh 也会自动关一次。
     "luci_enabled": False,
+    # ── Linux 云服务器模式（后端平台适配层）─────────────────────
+    # 平台标识。openwrt = 路由器本机；linux_server = 普通 Linux 云服务器。
+    #
+    # 注意：只有显式写成 linux_server 才会切到云服务器模板 ——
+    #    绝不靠「有没有 /etc/openwrt_release」判断：开发机就是 Ubuntu，
+    #    那样判会让既有 OpenWrt 场景（及其单测）全部误切。
+    "platform": "openwrt",
+    # 云服务器 SSH 是否直接放行。默认开 —— 关掉之后 SSH 只能靠敲门
+    # 白名单或静态白名单进，云主机上没有第二条带外通道。
+    "server_ssh_open": True,
+    # 云服务器 SSH 端口。默认 22；填 0 或留空 = 不直放。
+    "server_ssh_port": 22,
 }
 
 
@@ -1706,6 +1733,23 @@ def _is_port(v):
     return 1 <= n <= 65535
 
 
+def _parse_port_strict(v, allow_zero=False):
+    """把配置里的端口值解析成 int。非法返回 None（调用方按「没配」处理）。
+
+    为什么不用 str.isdigit()：它对全角数字（'２２'）和上标（'²'）都为真，
+    而 int('²') 直接抛 ValueError —— 端口会**原样**进 nft 规则文本，
+    解析失败宁可当成没配，也不能让整份规则加载不上去。
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    s = str(v).strip()
+    if not s or not (s.isascii() and s.isdigit()):
+        return None
+    n = int(s)
+    lo = 0 if allow_zero else 1
+    return n if lo <= n <= 65535 else None
+
+
 def _valid_ip(v, version=None):
     """合法 IPv4/IPv6 返回 True（version=4/6 时强制指定版本）
 
@@ -2014,6 +2058,26 @@ def validate_config(cfg):
     for key in ('knock1_port', 'knock2_port', 'knock3_port', 'knock4_port'):
         if key in cfg and not _is_port(cfg[key]):
             errs.append(f'{key} 端口非法: {cfg[key]!r}（只允许 1-65535）')
+
+    # 平台标识：只认两个显式值。写成别的东西会让平台判定行为不可预期。
+    if 'platform' in cfg:
+        _plat = str(cfg.get('platform') or '').strip()
+        if _plat not in ('openwrt', 'linux_server'):
+            errs.append(f"platform 非法: {_plat!r}（只允许 openwrt / linux_server）")
+
+    # 云服务器 SSH 直放配置。
+    # 端口允许空/0（= 不直放），其余必须是 1-65535 —— 它会**原样**进
+    # nft 规则文本，非法值会让整套规则加载失败。
+    if 'server_ssh_open' in cfg:
+        if not isinstance(cfg['server_ssh_open'], bool):
+            errs.append(f"server_ssh_open 必须是布尔值，当前为 {cfg['server_ssh_open']!r}")
+    if 'server_ssh_port' in cfg:
+        _sp = cfg['server_ssh_port']
+        if _sp is None or (isinstance(_sp, str) and not _sp.strip()):
+            pass                      # 空 = 不直放
+        elif _parse_port_strict(_sp, allow_zero=True) is None:
+            errs.append(f"server_ssh_port 非法: {_sp!r}（只允许 1-65535 的整数；"
+                        f"填 0 或留空表示不直放）")
 
     # 网段必须是具体网段，不能是 /0 或 /1。
     #
@@ -2730,6 +2794,28 @@ def _rp_autofill_path_rewrite(clean):
     return '；'.join(notes)
 
 
+def _server_ssh_port(config):
+    """配置里的服务器 SSH 端口。空 / 0 / 非法 → 0（表示不直放）。"""
+    val = (config or {}).get('server_ssh_port', 22)
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return 0
+    return _parse_port_strict(val) or 0
+
+
+def _server_ssh_rule_block(config):
+    """云服务器 SSH 直放规则块。
+
+    server_ssh_open 为假、或端口为空/0/非法 → 不生成（不直接放行）。
+    关掉直放后 SSH 只能靠敲门白名单或静态白名单进。
+    """
+    if not (config or {}).get('server_ssh_open', True):
+        return ''
+    port = _server_ssh_port(config)
+    if not port:
+        return ''
+    return '        tcp dport %d accept comment "server-ssh"' % port
+
+
 def config_to_variables(config):
     """将 web 配置转换为模板变量"""
     config = _migrate_forward_rules(config)
@@ -2772,6 +2858,16 @@ def config_to_variables(config):
                 if _is_port(port):
                     all_tcp.add(int(port))
 
+    # 云服务器：SSH 端口也要进 tcp_services —— 敲门成功后 @allowed4 才能
+    # 连上 SSH（server_ssh_open=False 时这是唯一的 SSH 通路）。
+    #
+    # 注意：只在云服务器模式做 —— OpenWrt 上把 22 塞进 tcp_services 等于让
+    # 敲门成功的来源 IP 能从 WAN 口直连路由器 SSH —— 那是行为变更。
+    if platform_mode.is_linux_server(config):
+        _ssh_port = _server_ssh_port(config)
+        if _ssh_port:
+            all_tcp.add(_ssh_port)
+
     # 生成端口集合定义（直接带 elements；集合里是 int，join 前统一转 str）
     tcp_elems = ", ".join(str(p) for p in sorted(all_tcp)) if all_tcp else ""
     udp_elems = ", ".join(str(p) for p in sorted(all_udp)) if all_udp else ""
@@ -2813,7 +2909,13 @@ def config_to_variables(config):
         "DEPLOY_MODE": (config.get("deploy_mode")
                         if config.get("deploy_mode") == "linux_gateway"
                         else "openwrt"),
+        # 运行平台（openwrt / linux_server）。决定用哪张模板。
+        "PLATFORM": platform_mode.get_platform(config),
     }
+
+    # 服务器 SSH 直放规则（只有云服务器模板里有这个占位符；
+    # OpenWrt 模板没有 ⇒ 那边完全不受影响）
+    variables["SERVER_SSH_RULE_BLOCK"] = _server_ssh_rule_block(config)
 
     # LAN 自定义放行端口规则
     lan_ports = _safe_ports(config.get("lan_allowed_ports", ""))
@@ -6374,11 +6476,20 @@ CHINA_IPS_SCRIPT = '''#!/bin/sh
 #   CHINA_IPS_URL          下载地址
 #   CHINA_IPS_MIN_ENTRIES  条目数下限
 #   CHINA_IPS_ALLOW_UPDATE 置 1 时接受上游变化并自动重新固定摘要
+#   CHINA_IPS_NFT_TABLE   目标 nftables 表名（默认 fw4；云服务器是 ghost_fw）
 NFT_FILE="${CHINA_IPS_NFT_FILE:-/etc/nftables/china-ips.nft}"
 SHA_FILE="${CHINA_IPS_SHA_FILE:-/etc/nftables/china-ips.sha256}"
 URL="${CHINA_IPS_URL:-https://cdn.jsdelivr.net/gh/17mon/china_ip_list@master/china_ip_list.txt}"
 MIN_ENTRIES="${CHINA_IPS_MIN_ENTRIES:-1000}"
 ALLOW_UPDATE="${CHINA_IPS_ALLOW_UPDATE:-0}"
+#
+# 注意：表名必须跟规则集里那张表一致 —— 生成的片段是 include 进规则集的，
+#    表名写死成 fw4 的话，云服务器（表名 ghost_fw）加载规则集时会报
+#    「No such file or directory」—— 整份规则集都加载不上去。
+NFT_TABLE="${CHINA_IPS_NFT_TABLE:-fw4}"
+# 传给下面的 python3（用环境变量而不是多传一个位置参数：那样会改动
+# python3 - "$TMP" ... 这行，tests/test_unverified_fixes.py 靠它抽脚本）。
+export NFT_TABLE
 
 TMP=$(mktemp) || exit 1
 trap 'rm -f "$TMP"' EXIT
@@ -6398,6 +6509,7 @@ import hashlib, ipaddress, os, sys, tempfile, time
 src, nft_file, sha_file = sys.argv[1], sys.argv[2], sys.argv[3]
 min_entries = int(sys.argv[4])
 allow_update = sys.argv[5] == "1"
+nft_table = os.environ.get("NFT_TABLE", "fw4")
 
 
 def die(msg):
@@ -6468,15 +6580,15 @@ if pinned and pinned != digest:
 
 # ── 3. 生成 nft 片段（先写临时文件，再原子替换）────────────────────
 lines = ["# 中国IP集合 - 自动生成 %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
-         "flush set inet fw4 china_ipv4"]
+         "flush set inet %s china_ipv4" % nft_table]
 batch = []
 for entry in entries:
     batch.append(entry)
     if len(batch) >= 500:
-        lines.append("add element inet fw4 china_ipv4 { %s }" % ", ".join(batch))
+        lines.append("add element inet %s china_ipv4 { %s }" % (nft_table, ", ".join(batch)))
         batch = []
 if batch:
-    lines.append("add element inet fw4 china_ipv4 { %s }" % ", ".join(batch))
+    lines.append("add element inet %s china_ipv4 { %s }" % (nft_table, ", ".join(batch)))
 content = "\\n".join(lines) + "\\n"
 
 dirname = os.path.dirname(nft_file) or "."
@@ -6559,8 +6671,19 @@ def install_china_ips():
         script_path = '/opt/nftables-web-v2/update-china-ips.sh'
         os.makedirs(os.path.dirname(script_path), exist_ok=True)
 
+        # 表名按当前平台写死进脚本（cron 跑的时候没有环境变量可继承）。
+        #
+        # 注意：生成的片段是 include 进规则集的，表名必须跟规则集那张表一致 ——
+        #    云服务器上是 ghost_fw，写死 fw4 会让整份规则集加载失败。
+        _table = platform_mode.nft_table_name(config)
+        _content = CHINA_IPS_SCRIPT
+        if '\n' in _content:
+            _shebang, _rest = _content.split('\n', 1)
+            _content = (_shebang + '\n# 由面板按当前平台写入的 nftables 表名'
+                       + '\nCHINA_IPS_NFT_TABLE=%s' % _table
+                       + '\nexport CHINA_IPS_NFT_TABLE\n' + _rest)
         with open(script_path, 'w') as f:
-            f.write(CHINA_IPS_SCRIPT)
+            f.write(_content)
         os.chmod(script_path, 0o755)
 
         # 添加 crontab：每周一凌晨3点执行
@@ -8158,6 +8281,17 @@ AUTH_AUDIT_LOG = os.environ.get(
 #     被后面的消息内容带偏。
 #   · 程序名和 pid 整段可选："kernel.crit " 这种没有 "prog:" 结构的
 #     也能收下，而不是整行丢掉。
+# journalctl 默认输出：Dec 14 09:14:00 hostname kernel: message
+#
+# 与 logread 的格式不同（没有 facility.level，也没有年份），所以单独解析。
+# 解析不出时间戳的行**照样显示**（时间用当前时间）—— 日志页一旦悄悄
+# 少给几行，用户就没法信它了。
+_JOURNAL_RE = re.compile(
+    r"^(?:(?P<mon>\w{3})\s+(?P<day>\d{1,2})\s+(?P<hms>\d{2}:\d{2}:\d{2})\s+)?"
+    r"(?:(?P<host>[A-Za-z0-9_.\-]+)\s+)?"
+    r"(?P<ident>[A-Za-z0-9_.\-/]+)(?:\[(?P<pid>\d+)\])?:\s(?P<msg>.*)$"
+)
+
 _SYSLOG_RE = re.compile(
     r"^(?:(?P<wday>\w{3})\s+)?(?P<mon>\w{3})\s+(?P<day>\d{1,2})\s+"
     r"(?P<hms>\d{2}:\d{2}:\d{2})(?:\s+(?P<year>\d{4}))?\s+"
@@ -8233,6 +8367,35 @@ def _iso_from_syslog(m, now_year):
     return dt.isoformat(timespec="seconds"), int(dt.timestamp())
 
 
+def _journal_entry(line, now_year):
+    """一行 journalctl 输出 → 日志条目（云服务器路径）。"""
+    m = _JOURNAL_RE.match(line)
+    now = datetime.datetime.now()
+    ts, epoch = now.isoformat(timespec="seconds"), int(now.timestamp())
+    if m and m.group("mon"):
+        mon = _MONTHS.get(m.group("mon").lower())
+        if mon:
+            try:
+                h, mi, sec = (int(x) for x in m.group("hms").split(":"))
+                dt = datetime.datetime(now_year, mon, int(m.group("day")), h, mi, sec)
+            except (ValueError, TypeError):
+                dt = None
+            if dt is not None:
+                ts, epoch = dt.isoformat(timespec="seconds"), int(dt.timestamp())
+    ident = (m.group("ident") if m else "") or "kernel"
+    msg = (m.group("msg") if m else "") or line
+    return {
+        "ts": ts,
+        "epoch": epoch,
+        "level": "info",
+        "source": ident,
+        "kind": "journal",
+        "facility": "kernel",
+        "pid": (m.group("pid") if m else "") or "",
+        "message": msg,
+    }
+
+
 def _read_audit_events(limit=2000):
     """读认证服务的 JSONL 审计日志，转成统一日志条目。
 
@@ -8298,6 +8461,70 @@ def _read_audit_events(limit=2000):
     return out
 
 
+def _finish_logs_response(raw, entries, sources, unparsed, syslog_count, lines):
+    """日志时间线的公共收尾：并入认证审计 → 排序 → 算水位 → 组装响应。
+
+    logread 与 journalctl 两条路径共用这一段（拆出来是为了让 OpenWrt
+    那条路径的源码保持原样，见 get_system_logs 里的说明）。
+    """
+    for e in _read_audit_events():
+        entries.append(e)
+        sources[AUTH_SOURCE] = sources.get(AUTH_SOURCE, 0) + 1
+
+    entries.sort(key=lambda e: e["epoch"], reverse=True)
+    entries = entries[:lines]
+
+    # 水位：真实上限是字节不是行数，实测 ≈86 字节/行，
+    # 所以「还能装多少行」只能按当前平均行长估算，不能当成准数。
+    size_kb = _log_size_kb()
+    total_bytes = len(raw.encode("utf-8", "replace"))
+    total_lines = raw.count("\n")
+    cap_bytes = size_kb * 1024
+    avg_bytes = (total_bytes / total_lines) if total_lines else 0
+    est_lines = int(cap_bytes / avg_bytes) if (cap_bytes and avg_bytes) else 0
+
+    sources = dict(sorted(sources.items(), key=lambda x: x[1], reverse=True))
+
+    return jsonify({
+        "success": True,
+        "total": len(entries),
+        "logs": entries,
+        "sources": sources,
+        "buffer": {
+            "log_size_kb": size_kb,
+            "used_bytes": total_bytes,
+            "total_lines": total_lines,
+            "used_pct": round(total_bytes / cap_bytes * 100, 1) if cap_bytes else 0,
+            "est_capacity_lines": est_lines,
+            "avg_bytes_per_line": round(avg_bytes, 1) if avg_bytes else 0,
+            "mem_total_kb": _mem_total_kb(),
+        },
+        "auth_merged": len(entries) - syslog_count if syslog_count else 0,
+        "unparsed": unparsed,
+    })
+
+
+def _journal_logs_response(lines):
+    """云服务器的系统日志：journalctl -k + 认证审计。
+
+    journalctl 的输出格式与 logread 不同（没有 facility.level，也没有年份），
+    所以单独解析，见 _journal_entry。
+    """
+    raw, err = platform_mode.read_kernel_logs_journalctl(limit=lines)
+    if err:
+        return jsonify({"success": False, "message": err}), 500
+    now_year = datetime.datetime.now().year
+    entries = []
+    sources = {}
+    for line in raw.split("\n"):
+        if not line.strip():
+            continue
+        entry = _journal_entry(line, now_year)
+        entries.append(entry)
+        sources[entry["source"]] = sources.get(entry["source"], 0) + 1
+    return _finish_logs_response(raw, entries, sources, 0, len(entries), lines)
+
+
 @app.route("/api/system/logs", methods=["GET"])
 def get_system_logs():
     """系统日志 = logread 全量 + 认证审计，合并成一条按时间倒序的时间线。
@@ -8331,6 +8558,15 @@ def get_system_logs():
         #
         # 正确做法：解码时用 replace 把非法字节换成 U+FFFD。
         # 解析不出来的行本来就已经计入 unparsed 单独返回，不会静默少行。
+        # ── 云服务器分支：内核日志在 journald 里 ─────────────────────
+        #
+        # 这里**提前返回**：下面那段 logread 代码保持原样不动 —— 改动它
+        #（哪怕只是挪一层缩进）会让 tests/mutation_check_concurrency_consistency.py
+        # 里 P1-44 那条变异的锚点失配 ⇒ 那条变异被「跳过」而不是被捕获，
+        # 守门形同虚设（见 tests/test_mutation_anchors.py 的说明）。
+        if platform_mode.is_linux_server(load_config()):
+            return _journal_logs_response(lines)
+
         result = subprocess.run(
             ["logread"], capture_output=True, text=True,
             errors="replace", timeout=20
@@ -8370,42 +8606,8 @@ def get_system_logs():
             sources[prog] = sources.get(prog, 0) + 1
 
         syslog_count = len(entries)
-
-        for e in _read_audit_events():
-            entries.append(e)
-            sources[AUTH_SOURCE] = sources.get(AUTH_SOURCE, 0) + 1
-
-        entries.sort(key=lambda e: e["epoch"], reverse=True)
-        entries = entries[:lines]
-
-        # 水位：真实上限是字节不是行数，实测 ≈86 字节/行，
-        # 所以「还能装多少行」只能按当前平均行长估算，不能当成准数。
-        size_kb = _log_size_kb()
-        total_bytes = len(raw.encode("utf-8", "replace"))
-        total_lines = raw.count("\n")
-        cap_bytes = size_kb * 1024
-        avg_bytes = (total_bytes / total_lines) if total_lines else 0
-        est_lines = int(cap_bytes / avg_bytes) if (cap_bytes and avg_bytes) else 0
-
-        sources = dict(sorted(sources.items(), key=lambda x: x[1], reverse=True))
-
-        return jsonify({
-            "success": True,
-            "total": len(entries),
-            "logs": entries,
-            "sources": sources,
-            "buffer": {
-                "log_size_kb": size_kb,
-                "used_bytes": total_bytes,
-                "total_lines": total_lines,
-                "used_pct": round(total_bytes / cap_bytes * 100, 1) if cap_bytes else 0,
-                "est_capacity_lines": est_lines,
-                "avg_bytes_per_line": round(avg_bytes, 1) if avg_bytes else 0,
-                "mem_total_kb": _mem_total_kb(),
-            },
-            "auth_merged": len(entries) - syslog_count if syslog_count else 0,
-            "unparsed": unparsed,
-        })
+        return _finish_logs_response(raw, entries, sources, unparsed,
+                                     syslog_count, lines)
     except Exception as e:
         return jsonify({"success": False, "message": str(e)}), 500
 
@@ -13024,6 +13226,9 @@ def _nginx_test():
 
 def _nginx_reload():
     """重载 nginx，如果没运行则启动"""
+    # 云服务器：nginx 由 systemd 管（没有 /etc/init.d/nginx 那条路）。
+    if platform_mode.is_linux_server(load_config()):
+        return platform_mode.reload_nginx_systemd()
     try:
         result = subprocess.run(["nginx", "-s", "reload"], capture_output=True, text=True, timeout=5)
         if result.returncode == 0:
@@ -14866,6 +15071,8 @@ def auth_status():
             # 原来这个状态只有服务端日志一行 [WARN]，界面上完全看不出来 ——
             # 管理员不知道此刻谁都能访问自己的面板。
             'access_boundary_warning': access_boundary_warning(),
+            # 运行平台（openwrt / linux_server）—— 前端据此切换界面元素。
+            'platform': platform_mode.get_platform(load_config()),
         }
     })
 
@@ -15104,14 +15311,28 @@ def _ensure_https_cert():
     return _ensure_self_signed_cert()
 
 
+def _nft_table():
+    """当前平台要操作的 nftables 表名：OpenWrt 是 fw4，云服务器是 ghost_fw。
+
+    判定口径与 platform_mode 一致：只认显式信号（环境变量
+    NFTABLES_WEB_PLATFORM / 配置里的 platform 字段），绝不靠发行版去猜。
+
+    配置用只读版读：load_config() 在配置损坏时会把文件移走，
+    这条探测路径上绝不能触发那种副作用。
+    """
+    return platform_mode.nft_table_name(_read_config_readonly())
+
+
 def _ruleset_is_empty():
-    """检查我们维护的 inet fw4 表是否还活着（nft list table inet fw4）。
+    """检查我们维护的 nftables 表是否还活着（nft list table inet <表名>）。
+
+    表名随平台走（见 _nft_table）：OpenWrt 是 fw4，云服务器是 ghost_fw。
 
     任何 subprocess 异常都视为"表不存在"（保守处理：宁可误报裸奔触发恢复，
     也不要漏报裸奔导致路由器真裸奔）。
     """
     try:
-        res = subprocess.run(['nft', 'list', 'table', 'inet', 'fw4'],
+        res = subprocess.run(['nft', 'list', 'table', 'inet', _nft_table()],
                              capture_output=True, text=True, timeout=5)
         return res.returncode != 0
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
@@ -15628,10 +15849,20 @@ def _auto_recover_ruleset_if_empty():
     3. RULES_PATH.backup（首次 apply 时保存的"应用前"快照）
     4. basic lockdown（WAN block / LAN allow，兜底保证路由器不裸奔）
 
-    任何一个通过双重验证（nft -f returncode=0 + fw4 表真存在）就停止。
+    任何一个通过双重验证（nft -f returncode=0 + 目标表真存在）就停止。
     全部失败也只记录日志，不抛异常（ruleset 空只是"没规则"而非"程序错误"，
     不应阻止 Web 服务起来 —— 用户至少还能 SSH 进来手动修）。
+
+    ⚠️ linux_server（云服务器）模式**整条链路都不走**：这四级恢复全是
+    OpenWrt 口径，尤其是优先级 4 的 basic lockdown（wan block / lan allow
+    装表）—— 放到云主机上会把 SSH 和面板一起关掉 = 把机器锁死。
+    云服务器的规则由面板手动「应用规则」下发。
     """
+    if platform_mode.is_linux_server(_read_config_readonly()):
+        print('[INFO] linux_server 模式跳过启动自动灌规则/lockdown'
+              '（防云主机锁死；请由面板手动应用规则）', flush=True)
+        return
+
     if not _ruleset_is_empty():
         return  # 表存在 → ruleset 健康，无需恢复
 
@@ -15722,7 +15953,7 @@ def _auto_recover_ruleset_if_empty():
 def _ruleset_is_functional():
     """比 _ruleset_is_empty 更严：表在、而且链真的带策略。
 
-    为什么单独一个函数：_ruleset_is_empty 只看 `nft list table inet fw4` 的
+    为什么单独一个函数：_ruleset_is_empty 只看 `nft list table inet <表名>` 的
     返回码，也就是「表在不在」。但表被 flush 空之后依然存在、返回码依然是 0 ——
     此时内核里一条规则都没有，_ruleset_is_empty 照样说「健康」。
     回滚链路依赖 _ruleset_is_empty 的宽松语义（宁可误报也不能漏报裸奔），
@@ -15730,13 +15961,14 @@ def _ruleset_is_functional():
 
     返回 (bool, str)：第一个是是否可用，第二个是给人看的说明。
     """
+    table = _nft_table()
     try:
-        res = subprocess.run(['nft', 'list', 'table', 'inet', 'fw4'],
+        res = subprocess.run(['nft', 'list', 'table', 'inet', table],
                              capture_output=True, text=True, timeout=5)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
         return False, f'无法查询规则集: {e}'
     if res.returncode != 0:
-        return False, 'table inet fw4 不存在'
+        return False, f'table inet {table} 不存在'
     out = res.stdout or ''
     if 'hook input' not in out:
         return False, 'input 链未挂载 —— 规则集不完整（可能被整体 flush 过）'

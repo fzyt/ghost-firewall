@@ -1,0 +1,50 @@
+# Ghost Firewall —— 认证网关（systemd 单元）
+#
+# 平台：普通 Linux 云服务器（Debian / Ubuntu）。
+# 职责：公网入口的认证（8443，由 nginx 终结 TLS 后转发到 127.0.0.1:8444）。
+#
+# 降权口径（与 backend/auth_gateway.py 的 _drop_privileges() 对过）
+# ---------------------------------------------------------------
+# _drop_privileges() 只在环境变量 AUTH_DROP_UID 存在时才动作：
+# 没设 = 整体跳过（开发机与单元测试不以 root 跑），
+# 设了 = 必须 uid != 0、gid 齐、用户名齐，否则直接退出拒绝启动。
+#
+# 本单元**不**用 AUTH_DROP_* 那条路，而是 systemd 原生的 User=/Group=：
+# 进程从第一刻起就是 nftweb，没有「以 root 起来再 setuid」的窗口 ——
+# 降权更彻底，也不用在单元里写死 uid/gid。
+# 代价是网关不能再用 AUTH_DROP_* 变量（两者互斥），这正是我们要的。
+#
+# 权限要求（setup/setup-linux.sh 按同一套预建，与 OpenWrt 的
+# backend/nftables-web-auth.init 里 prepare_nftweb_files 一致）：
+#   /etc/nftables/                                    2750 root:nftweb
+#   /etc/nftables/nftables-web-config.json            0640 root:nftweb  可读
+#   /etc/nftables/nftables-web-secret                  0640 root:nftweb  可读
+#   /etc/nftables/nftables-web-password                0640 root:nftweb  可读
+#   /etc/nftables/nftables-web-auth-ratelimit.json            0600 nftweb 可写
+#   /etc/nftables/nftables-web-auth-ratelimit-revoked.json    0600 nftweb 可写
+#   /var/log/nftables-web-auth.log                     0640 nftweb      可写
+#
+# 注意：网关读不到 /etc/nftables/nftables-web-session-secret（0600 root:root）
+#    —— 那是面板的会话签名密钥，攻陷网关也不该签得出面板会话。
+
+[Unit]
+Description=Ghost Firewall 认证网关
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=NFTABLES_WEB_PLATFORM=linux_server
+# 只绑回环：公网流量一律由 nginx 转发过来
+Environment=AUTH_BIND_HOST=127.0.0.1
+Environment=AUTH_API_PORT=8444
+WorkingDirectory=/opt/nftables-web-v2/backend
+ExecStart=/usr/bin/python3 /opt/nftables-web-v2/backend/auth_gateway.py
+# 降权：直接以 nftweb 运行（理由见文件头）
+User=nftweb
+Group=nftweb
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

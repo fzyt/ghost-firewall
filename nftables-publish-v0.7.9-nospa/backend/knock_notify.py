@@ -28,6 +28,8 @@ import subprocess
 import threading
 import time
 
+import platform_mode
+
 
 SMTP_SECRET_PATH = os.environ.get(
     'NFTWEB_SMTP_SECRET_FILE', '/etc/nftables/smtp-secret'
@@ -429,16 +431,40 @@ class KnockNotifier:
             event, settings, cfg = item
             self._send_one(event, settings, cfg)
 
+    def _log_source(self):
+        """日志来源：'logread'（OpenWrt）或 'journalctl'（云服务器）。
+
+        云服务器没有 logread，内核日志在 journald 里；
+        另外「没有 logread 但有 journalctl」时也走 journalctl ——
+        那样至少还能收到敲门成功的通知。
+        """
+        cfg = None
+        try:
+            cfg = self._config_loader() or {}
+        except Exception:
+            cfg = None
+        if platform_mode.is_linux_server(cfg):
+            return 'journalctl'
+        if shutil.which('logread') is None and shutil.which('journalctl') is not None:
+            return 'journalctl'
+        return 'logread'
+
     def _watcher_loop(self):
         while not self._stop.is_set():
-            logread_bin = shutil.which('logread')
-            if not logread_bin:
+            source = self._log_source()
+            if source == 'journalctl':
+                log_bin = shutil.which('journalctl')
+                cmd = [log_bin, '-k', '-f', '-n', '0', '--no-pager']
+            else:
+                log_bin = shutil.which('logread')
+                cmd = [log_bin, '-f']
+            if not log_bin:
                 self._stop.wait(30.0)
                 continue
             proc = None
             try:
                 proc = subprocess.Popen(
-                    [logread_bin, '-f'],
+                    cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
@@ -450,7 +476,7 @@ class KnockNotifier:
                         break
                     self.handle_log_line(line)
             except Exception as e:
-                print('[WARN] knock_notify logread 监听异常: %s' % e, flush=True)
+                print('[WARN] knock_notify %s 监听异常: %s' % (source, e), flush=True)
             finally:
                 if proc is not None:
                     try:
@@ -477,12 +503,16 @@ class KnockNotifier:
         self._stop.set()
 
     def status(self):
+        source = self._log_source()
         with self._lock:
             return {
                 'watcher_running': bool(
                     self._watcher_thread and self._watcher_thread.is_alive()
                 ),
+                # logread_available 保留（旧前端/旧脚本在读）
                 'logread_available': shutil.which('logread') is not None,
+                # 当前实际用的日志来源：logread 或 journalctl
+                'log_source': source,
                 'last_sent': self.last_sent,
                 'last_error': self.last_error,
             }
@@ -505,6 +535,8 @@ def get_watcher_status():
         return {
             'watcher_running': False,
             'logread_available': shutil.which('logread') is not None,
+            'log_source': ('journalctl' if (shutil.which('logread') is None
+                            and shutil.which('journalctl')) else 'logread'),
             'last_sent': None,
             'last_error': '',
         }

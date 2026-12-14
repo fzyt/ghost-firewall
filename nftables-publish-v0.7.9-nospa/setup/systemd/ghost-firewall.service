@@ -1,0 +1,35 @@
+# Ghost Firewall —— 管理面板（systemd 单元）
+#
+# 平台：普通 Linux 云服务器（Debian / Ubuntu），不是 OpenWrt。
+# OpenWrt 那边的启动方式是 backend/nftables-web.init（procd），
+# 本单元**只**用于云服务器，两套互不干扰。
+#
+# 端口与访问路径：
+#   面板本体 HTTPS 5443，只绑 127.0.0.1 —— 云服务器上没有「内网网卡」
+#   这回事，管理入口走 SSH 隧道：
+#       ssh -L 127.0.0.1:5443:127.0.0.1:5443 root@<服务器IP>
+#   公网入口由另一个服务（ghost-firewall-auth.service，8443）承担。
+
+[Unit]
+Description=Ghost Firewall 管理面板
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 平台标识必须显式给：backend/platform_mode.py 只认这个环境变量
+# 或配置里的 platform 字段，绝不靠发行版名 / 有没有 openwrt_release 去猜
+# （开发机本身就是 Ubuntu，猜错会把规则装到错误的表里）。
+Environment=NFTABLES_WEB_PLATFORM=linux_server
+# 只绑回环。面板要管 nftables 规则，必须以 root 跑；
+# 但对外一律走 nginx / SSH 隧道，不直接暴露。
+Environment=NFTABLES_WEB_BIND=127.0.0.1
+# app.py 用的是同目录导入（from template_engine import ...），
+# 工作目录不对会直接 ImportError 起不来。
+WorkingDirectory=/opt/nftables-web-v2/backend
+ExecStart=/usr/bin/python3 /opt/nftables-web-v2/backend/app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

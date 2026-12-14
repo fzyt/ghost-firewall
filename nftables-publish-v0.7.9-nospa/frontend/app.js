@@ -39,6 +39,12 @@ function app() {
       // 非空就要在界面上明确告诉用户「此刻谁都能访问你的面板」。
       accessWarning: '',
     },
+    // 运行平台：'openwrt'（路由器本机，默认）或 'linux_server'（普通云服务器）。
+    //
+    // 由 /api/auth/status 的 platform 字段写入，取不到就当 openwrt ——
+    // 宁可多显示 OpenWrt 专属项，也不要在云服务器上误显路由器专属项。
+    // 口径必须与后端 backend/platform_mode.py 完全一致。
+    platform: 'openwrt',
     // 默认打开的页面。
     //
     // 2026-10-30 从「网络接口」改成「防火墙状态」：用户打开面板最想知道的是
@@ -80,9 +86,12 @@ function app() {
       // 两者都是「看一眼设备现在怎么样」的状态页，不是配置项。
       // 排在一起是因为用户排查时的顺序就是：设备本身 → 防火墙状态。
       { id: 'system-info', label: '系统信息', icon: 'ℹ️' },
-      { id: 'network', label: '网络接口' },
+      // openwrtOnly = 这一页只在路由器本机上有意义（云服务器上没有
+      // OpenWrt 的 network/uci/dnsmasq，也没有「转发到内网设备」这回事）。
+      // 云服务器模式下由 index.html 的 x-show 隐藏。
+      { id: 'network', label: '网络接口', openwrtOnly: true },
       { id: 'knock', label: '端口敲门' },
-      { id: 'ports', label: '端口转发' },
+      { id: 'ports', label: '端口转发', openwrtOnly: true },
       { id: 'trust', label: '信任IP' },
       { id: 'logs', label: '日志开关' },
       { id: 'syslog', label: '系统日志' },
@@ -91,7 +100,7 @@ function app() {
       // 放在一起是因为排查顺序就是「先看事件，再看来源」。
       { id: 'visitors', label: '访客' },
       { id: 'foreign', label: '国外IP拦截' },
-      { id: 'dns-lan', label: 'DNS 设置', icon: '🌐' },
+      { id: 'dns-lan', label: 'DNS 设置', icon: '🌐', openwrtOnly: true },
       { id: 'ddns', label: 'DDNS' },
       { id: 'firewall', label: '防火墙规则' },
       { id: 'lists', label: '名单管理', icon: '📋' },
@@ -474,6 +483,17 @@ function app() {
       }
     },
 
+    /**
+     * 是否运行在普通 Linux 云服务器上。
+     *
+     * 只认这一个平台标识 —— 界面切换必须与后端 backend/platform_mode.py
+     * 的口径完全一致（那边只认环境变量或配置里的 platform 字段），
+     * 两边判据不同就会出现「后端按云服务器跑、前端按路由器显示」。
+     */
+    isLinuxServer() {
+      return this.platform === 'linux_server';
+    },
+
     async checkAuth() {
       try {
         const data = await api.get('/api/auth/status');
@@ -492,6 +512,9 @@ function app() {
         // 必须在 catch 之外赋值 —— 出错时也要显示上一次拿到的告警，
         // 否则「接口挂了」反而把「面板此刻不设防」这条信息藏掉了。
         this.auth.accessWarning = d.access_boundary_warning || '';
+        // 运行平台（openwrt / linux_server）—— 决定哪些界面元素该隐藏。
+        // 接口没给就当 openwrt（= 现有行为，一点都不变）。
+        this.platform = d.platform || 'openwrt';
       } catch (e) {
         // 401 说明未登录（虽然 status 端点本身放行，但保险起见）
         this.auth.authenticated = false;

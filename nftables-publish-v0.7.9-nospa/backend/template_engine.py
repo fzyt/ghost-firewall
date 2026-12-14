@@ -5,6 +5,8 @@ import re
 import os
 
 TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), 'templates', 'nftables.conf')
+# 云服务器模板（单网卡 Linux 云主机）。平台判定见 backend/platform_mode.py。
+TEMPLATE_PATH_SERVER = os.path.join(os.path.dirname(__file__), 'templates', 'nftables-server.conf')
 
 # 名单元素级 timeout 的上限（秒）。7 天。
 # 为什么要有上限：这个秒数会被**原样拼进 nft 规则文本**，而规则集文件是
@@ -51,10 +53,35 @@ def split_list_elem(raw):
     return None, ''
 
 
-def load_template():
-    """读取原始模板"""
-    with open(TEMPLATE_PATH, 'r') as f:
+def load_template(platform=None):
+    """读取原始模板。platform='linux_server' 时用云服务器模板。
+
+    注意：平台判定只认显式信号（platform_mode.get_platform）：环境变量或
+    配置里的 platform 字段。绝不靠「有没有 /etc/openwrt_release」猜 ——
+    开发机就是 Ubuntu，那样判会让所有 OpenWrt 场景误切到云服务器模板。
+    """
+    path = TEMPLATE_PATH_SERVER if platform == 'linux_server' else TEMPLATE_PATH
+    with open(path, 'r') as f:
         return f.read()
+
+
+def _china_filter_block(platform):
+    """国外 IP 拦截规则块（不带日志的那一版）。
+
+    OpenWrt 绑在 WAN 口上；云服务器是单网卡、没有「WAN 口」这回事，
+    而且接口名随云厂商变（ens3 / eth0 / enp0s3 …）⇒ 不绑接口，
+    只按源地址判断。
+    """
+    pfx = '' if platform == 'linux_server' else 'iifname $WAN_IF '
+    return ('        #%sip saddr != @china_ipv4 log prefix "[FOREIGN-SCAN] " drop\n'
+            '        %sip saddr != @china_ipv4 drop' % (pfx, pfx))
+
+
+def _china_log_block(platform):
+    """国外 IP 拦截规则块（带日志的那一版）。"""
+    pfx = '' if platform == 'linux_server' else 'iifname $WAN_IF '
+    return ('        %sip saddr != @china_ipv4 log prefix "[FOREIGN-SCAN] " drop\n'
+            '        #%sip saddr != @china_ipv4 drop' % (pfx, pfx))
 
 
 def generate_rules(variables, log_switches, list_elements=None):
@@ -68,15 +95,15 @@ def generate_rules(variables, log_switches, list_elements=None):
 
     返回: str - 生成的 nftables 规则文本
     """
-    template = load_template()
+    platform = variables.get('PLATFORM', 'openwrt')
+    template = load_template(platform)
 
     # 0. 处理中国IP拦截开关（在日志开关之前，因为日志开关依赖这些行）
     if variables.get("CHINA_IP_BLOCK") == "true":
         template = template.replace("# CHINA_IP_SET_BLOCK",
             "    # 中国IP集合，根据集合文件自动更新\n    set china_ipv4 {\n        type ipv4_addr;\n        flags interval;\n    }")
         template = template.replace("# CHINA_IP_FILTER_BLOCK",
-            "        #iifname $WAN_IF ip saddr != @china_ipv4 log prefix \"[FOREIGN-SCAN] \" drop\n"
-            "        iifname $WAN_IF ip saddr != @china_ipv4 drop")
+                                   _china_filter_block(platform))
         template = template.replace("# CHINA_IP_INCLUDE_BLOCK",
             '# 包含中国IP列表\ninclude "/etc/nftables/china-ips.nft"')
     else:
@@ -90,10 +117,8 @@ def generate_rules(variables, log_switches, list_elements=None):
 
     # 境外IP拦截日志
     if log_switches.get("foreign_scan_log"):
-        template = template.replace(
-            "        #iifname $WAN_IF ip saddr != @china_ipv4 log prefix \"[FOREIGN-SCAN] \" drop\n        iifname $WAN_IF ip saddr != @china_ipv4 drop",
-            "        iifname $WAN_IF ip saddr != @china_ipv4 log prefix \"[FOREIGN-SCAN] \" drop\n        #iifname $WAN_IF ip saddr != @china_ipv4 drop"
-        )
+        template = template.replace(_china_filter_block(platform),
+                                   _china_log_block(platform))
 
     # WAN拒绝流量日志
     if log_switches.get("wan_drop_log"):
@@ -223,6 +248,11 @@ def generate_rules(variables, log_switches, list_elements=None):
     template = template.replace("# DNS_LAN_BLOCK", variables.get("DNS_LAN_BLOCK", ""))
     template = template.replace("# DNS_HIJACK_FWD_BLOCK", variables.get("DNS_HIJACK_FWD_BLOCK", ""))
     template = template.replace("# DNS_HIJACK_NAT_BLOCK", variables.get("DNS_HIJACK_NAT_BLOCK", ""))
+
+    # 服务器 SSH 直放规则：只有云服务器模板里有这个占位符（OpenWrt 模板
+    # 没有 ⇒ 这里的 replace 是空操作，既有 OpenWrt 路径完全不变）。
+    template = template.replace("# SERVER_SSH_RULE_BLOCK",
+                               variables.get("SERVER_SSH_RULE_BLOCK", ""))
 
     # LAN 模式切换 + LAN 自定义放行端口
     access_mode = variables.get("ACCESS_MODE", "trusted")
