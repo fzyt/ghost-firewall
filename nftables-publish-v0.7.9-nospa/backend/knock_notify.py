@@ -14,10 +14,17 @@
    只发 1 封；异步有界队列发送，超时/断网绝不阻塞面板或防火墙。
 4. **发信方式**：标准库 `smtplib` + `ssl` + `EmailMessage`，默认支持
    QQ 邮箱（`smtp.qq.com:465` SSL + 16 位授权码）、163 邮箱及任意标准 SMTP。
+5. **Webhook 通知**（可选，与邮件互不阻塞）：标准库 `urllib.request` 推送
+   通用 JSON / 钉钉 / 飞书 / 企业微信 / Bark 五种负载，钉钉与飞书支持加签。
+   Webhook 地址与加签密钥同样隔离在 0600 凭据文件里，API 只回显脱敏地址。
 """
+import base64
 import datetime
 from email.message import EmailMessage
+import hashlib
+import hmac
 import ipaddress
+import json
 import os
 import queue
 import re
@@ -27,12 +34,19 @@ import ssl
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import platform_mode
 
 
 SMTP_SECRET_PATH = os.environ.get(
     'NFTWEB_SMTP_SECRET_FILE', '/etc/nftables/smtp-secret'
+)
+
+WEBHOOK_SECRET_PATH = os.environ.get(
+    'NFTWEB_WEBHOOK_SECRET_FILE', '/etc/nftables/webhook-secret'
 )
 
 DEFAULT_NOTIFY_CONFIG = {
@@ -44,6 +58,8 @@ DEFAULT_NOTIFY_CONFIG = {
     'smtp_user': '',
     'to_email': '',
     'cooldown_seconds': 60,
+    'webhook_enabled': False,
+    'webhook_type': 'generic',  # generic | dingtalk | feishu | wecom | bark
 }
 
 SMTP_PRESETS = [
@@ -78,6 +94,38 @@ SMTP_PRESETS = [
 ]
 
 SMTP_TIMEOUT = 15
+
+WEBHOOK_TYPES = ('generic', 'dingtalk', 'feishu', 'wecom', 'bark')
+
+WEBHOOK_PRESETS = [
+    {
+        'id': 'generic',
+        'name': '通用 Webhook',
+        'desc': '向任意地址 POST 标准 JSON（event/method/scope/ip/timestamp/host/message）',
+    },
+    {
+        'id': 'dingtalk',
+        'name': '钉钉机器人',
+        'desc': 'markdown 消息，可选加签（secret 拼 timestamp/sign 查询参数）',
+    },
+    {
+        'id': 'feishu',
+        'name': '飞书机器人',
+        'desc': 'text 消息，可选加签（timestamp/sign 放在 JSON body 里）',
+    },
+    {
+        'id': 'wecom',
+        'name': '企业微信机器人',
+        'desc': 'markdown 消息',
+    },
+    {
+        'id': 'bark',
+        'name': 'Bark 推送',
+        'desc': 'title/body 推送，分组固定为 GhostFirewall',
+    },
+]
+
+WEBHOOK_TIMEOUT = 10
 
 _HOST_RE = re.compile(r'^[A-Za-z0-9]([A-Za-z0-9\-\.]*[A-Za-z0-9])?$')
 _EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$')
@@ -152,10 +200,114 @@ def clear_smtp_password(secret_path=None):
         raise KnockNotifyError('清除授权码失败: %s' % e)
 
 
+# ── Webhook 地址校验与脱敏 ────────────────────────────────────
+
+def validate_webhook_url(url):
+    """校验 Webhook 地址：只允许 http/https，且不含空白与控制字符。"""
+    s = str(url or '').strip()
+    if not s:
+        raise KnockNotifyError('Webhook 地址不能为空')
+    if len(s) > 2048:
+        raise KnockNotifyError('Webhook 地址过长（上限 2048 字符）')
+    if _has_control_chars(s) or any(ch.isspace() for ch in s):
+        raise KnockNotifyError('Webhook 地址不允许包含空白或控制字符')
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        raise KnockNotifyError('Webhook 地址格式不对')
+    if parsed.scheme.lower() not in ('http', 'https'):
+        raise KnockNotifyError('Webhook 地址只允许 http:// 或 https://')
+    if not parsed.hostname:
+        raise KnockNotifyError('Webhook 地址缺少主机名')
+    return s
+
+
+def mask_webhook_url(url):
+    """脱敏地址：只保留协议与主机，路径/查询/参数一律用 *** 遮蔽。"""
+    s = str(url or '').strip()
+    if not s:
+        return ''
+    try:
+        parsed = urllib.parse.urlsplit(s)
+        host = parsed.hostname or ''
+        if host and parsed.port:
+            host = '%s:%d' % (host, parsed.port)
+    except ValueError:
+        return '***'
+    if not host:
+        return '***'
+    return '%s://%s/***' % (parsed.scheme or 'http', host)
+
+
+# ── Webhook 凭据文件读写（0600，地址与加签密钥都不进 config.json）────
+
+def read_webhook_config(secret_path=None):
+    """读取 Webhook 凭据（地址 + 加签密钥）。文件缺失或损坏时返回空 dict。"""
+    path = secret_path or WEBHOOK_SECRET_PATH
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        'url': str(data.get('url') or ''),
+        'secret': str(data.get('secret') or ''),
+    }
+
+
+def has_webhook_config(secret_path=None):
+    """是否已保存可用的 Webhook 地址。"""
+    return bool(read_webhook_config(secret_path=secret_path).get('url'))
+
+
+def write_webhook_config(url, secret='', secret_path=None):
+    """原子写入 Webhook 地址与加签密钥并强制 0600 权限。"""
+    path = secret_path or WEBHOOK_SECRET_PATH
+    key = str(secret or '').strip()
+    if _has_control_chars(key):
+        raise KnockNotifyError('Webhook 加签密钥包含非法控制字符')
+    data = {
+        'url': validate_webhook_url(url),
+        'secret': key,
+    }
+
+    parent = os.path.dirname(path) or '.'
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp_path = '%s.tmp.%d' % (path, os.getpid())
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def clear_webhook_config(secret_path=None):
+    path = secret_path or WEBHOOK_SECRET_PATH
+    try:
+        if os.path.exists(path):
+            os.unlink(path)
+    except OSError as e:
+        raise KnockNotifyError('清除 Webhook 凭据失败: %s' % e)
+
+
 # ── 配置校验与脱敏视图 ────────────────────────────────────────
 
-def validate_notify_config(raw, password_available=False):
-    """校验并归一化敲门邮件通知配置。返回归一化 dict，非法抛 KnockNotifyError。"""
+def validate_notify_config(raw, password_available=False, webhook_url_available=False):
+    """校验并归一化敲门通知配置（邮件 + Webhook）。返回归一化 dict，非法抛 KnockNotifyError。
+
+    注意：返回的 dict **不含** Webhook 地址与加签密钥 —— 那两个是凭据，
+    只进 0600 文件，不进 config.json。
+    """
     if not isinstance(raw, dict):
         raise KnockNotifyError('通知配置必须是 JSON 对象')
 
@@ -208,6 +360,22 @@ def validate_notify_config(raw, password_available=False):
         if not password_available:
             raise KnockNotifyError('启用邮件通知时必须先设置 SMTP 授权码')
 
+    webhook_enabled = bool(raw.get('webhook_enabled', False))
+    webhook_type = str(
+        raw.get('webhook_type', DEFAULT_NOTIFY_CONFIG['webhook_type']) or 'generic'
+    ).strip().lower()
+    if webhook_type not in WEBHOOK_TYPES:
+        raise KnockNotifyError('Webhook 平台只允许 %s' % ' / '.join(WEBHOOK_TYPES))
+
+    raw_url = str(raw.get('webhook_url', '') or '').strip()
+    if raw_url:
+        raw_url = validate_webhook_url(raw_url)
+    raw_secret = str(raw.get('webhook_secret', '') or '').strip()
+    if raw_secret and _has_control_chars(raw_secret):
+        raise KnockNotifyError('Webhook 加签密钥包含非法控制字符')
+    if webhook_enabled and not (raw_url or webhook_url_available):
+        raise KnockNotifyError('启用 Webhook 通知时必须填写 Webhook 地址')
+
     return {
         'enabled': enabled,
         'wan_only': wan_only,
@@ -217,6 +385,8 @@ def validate_notify_config(raw, password_available=False):
         'smtp_user': user,
         'to_email': to_email,
         'cooldown_seconds': cooldown,
+        'webhook_enabled': webhook_enabled,
+        'webhook_type': webhook_type,
     }
 
 
@@ -319,6 +489,116 @@ def format_knock_email(event, router_ip='', whitelist_timeout=18000):
     return subject, '\n'.join(lines)
 
 
+# ── Webhook 负载构造与发送（纯标准库 urllib）──────────────────
+
+def _dingtalk_sign(timestamp_ms, secret):
+    """钉钉签名：HMAC-SHA256(secret, "timestamp\nsecret") 后 base64。"""
+    string_to_sign = '%s\n%s' % (timestamp_ms, secret)
+    digest = hmac.new(
+        secret.encode('utf-8'), string_to_sign.encode('utf-8'), hashlib.sha256
+    ).digest()
+    return base64.b64encode(digest).decode('utf-8')
+
+
+def _feishu_sign(timestamp_s, secret):
+    """飞书签名：HMAC 的 key 是空串，message 是 "timestamp\nsecret"。"""
+    string_to_sign = '%s\n%s' % (timestamp_s, secret)
+    digest = hmac.new(
+        string_to_sign.encode('utf-8'), b'', hashlib.sha256
+    ).digest()
+    return base64.b64encode(digest).decode('utf-8')
+
+
+def build_webhook_request(webhook_type, event, secret='', host=''):
+    """按平台构造 Webhook 请求。
+
+    返回 (payload, query)：
+      · payload  走 JSON 请求体
+      · query    追加到 URL 的查询参数（钉钉签名用）
+    """
+    wtype = str(webhook_type or 'generic').strip().lower()
+    scope = str(event.get('scope') or 'WAN')
+    src_ip = str(event.get('src_ip') or '')
+    method = str(event.get('method') or 'port_knock')
+    ts = str(event.get('time') or datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+    title = '端口敲门成功'
+    message = (
+        '端口敲门验证成功，来源 IP 已加入白名单。\n'
+        '时间：%s\n'
+        '来源 IP：%s（%s）\n'
+        '触发方式：%s%s\n'
+        '如非本人操作，请尽快登录管理面板检查名单与敲门端口配置。'
+    ) % (ts, src_ip, scope, method, ('\n设备：%s' % host) if host else '')
+    if scope == 'TEST':
+        message = '[测试] ' + message
+
+    if wtype == 'dingtalk':
+        payload = {
+            'msgtype': 'markdown',
+            'markdown': {'title': title, 'text': '#### %s\n\n%s' % (title, message)},
+        }
+        query = {}
+        if secret:
+            ts_ms = str(int(time.time() * 1000))
+            query = {'timestamp': ts_ms, 'sign': _dingtalk_sign(ts_ms, secret)}
+        return payload, query
+
+    if wtype == 'feishu':
+        payload = {'msg_type': 'text', 'content': {'text': message}}
+        if secret:
+            ts_s = str(int(time.time()))
+            payload['timestamp'] = ts_s
+            payload['sign'] = _feishu_sign(ts_s, secret)
+        return payload, {}
+
+    if wtype == 'wecom':
+        return {'msgtype': 'markdown', 'markdown': {'content': message}}, {}
+
+    if wtype == 'bark':
+        return {'title': title, 'body': message, 'group': 'GhostFirewall'}, {}
+
+    return {
+        'event': 'knock_success',
+        'method': method,
+        'scope': scope,
+        'ip': src_ip,
+        'timestamp': ts,
+        'host': host,
+        'message': message,
+    }, {}
+
+
+def _http_error_body(e):
+    try:
+        return e.read(256).decode('utf-8', errors='replace').strip()
+    except Exception:
+        return ''
+
+
+def send_webhook(url, webhook_type, event, secret='', host='', timeout=WEBHOOK_TIMEOUT):
+    """发送 Webhook 通知（标准库 urllib）。失败抛 KnockNotifyError。"""
+    target = validate_webhook_url(url)
+    payload, query = build_webhook_request(webhook_type, event, secret=secret, host=host)
+    full_url = target
+    if query:
+        sep = '&' if urllib.parse.urlsplit(target).query else '?'
+        full_url = target + sep + urllib.parse.urlencode(query)
+    data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(full_url, data=data, method='POST')
+    req.add_header('Content-Type', 'application/json; charset=utf-8')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.getcode()
+            body = resp.read(2048).decode('utf-8', errors='replace')
+    except urllib.error.HTTPError as e:
+        raise KnockNotifyError('Webhook 返回 HTTP %s: %s' % (e.code, _http_error_body(e)))
+    except (urllib.error.URLError, OSError) as e:
+        raise KnockNotifyError('Webhook 发送失败: %s' % e)
+    if status < 200 or status >= 300:
+        raise KnockNotifyError('Webhook 返回 HTTP %s' % status)
+    return {'status': status, 'response': body[:512]}
+
+
 # ── 内核敲门成功日志解析 ──────────────────────────────────────
 
 def parse_knock_log_line(line):
@@ -348,22 +628,29 @@ def parse_knock_log_line(line):
 class KnockNotifier:
     """监听敲门成功事件并按冷却窗口异步发送邮件。"""
 
-    def __init__(self, config_loader, sender=None, secret_path=None):
+    def __init__(self, config_loader, sender=None, secret_path=None,
+                 webhook_sender=None, webhook_secret_path=None):
         self._config_loader = config_loader
         self._sender = sender or send_email
         self._secret_path = secret_path
+        self._webhook_sender = webhook_sender or send_webhook
+        self._webhook_secret_path = webhook_secret_path
         self._lock = threading.Lock()
         self._last_notified = {}  # (scope, src_ip) -> monotonic ts
         self._queue = queue.Queue(maxsize=32)
+        self._webhook_queue = queue.Queue(maxsize=32)
         self._stop = threading.Event()
         self._worker_thread = None
+        self._webhook_thread = None
         self._watcher_thread = None
         self.last_sent = None
         self.last_error = ''
+        self.last_webhook_sent = None
+        self.last_webhook_error = ''
 
     def should_notify(self, event, settings, now=None):
         """判断是否应当发送通知（开关 + wan_only + 冷却去重）。"""
-        if not settings.get('enabled', False):
+        if not (settings.get('enabled', False) or settings.get('webhook_enabled', False)):
             return False
         if settings.get('wan_only', True) and event.get('scope') != 'WAN':
             return False
@@ -395,11 +682,50 @@ class KnockNotifier:
         settings = merge_notify_config(cfg)
         if not self.should_notify(event, settings, now=now):
             return False
+        return self._dispatch(event, settings, cfg)
+
+    def _dispatch(self, event, settings, cfg):
+        """投递给已启用的通道。
+
+        邮件与 Webhook 各走各的队列、各有各的工作线程 ⇒ 互不阻塞：
+        Webhook 卡住不会拖慢邮件，邮件失败也不影响 Webhook。
+        """
+        queued = False
+        if settings.get('enabled', False):
+            try:
+                self._queue.put_nowait((event, settings, cfg))
+                queued = True
+            except queue.Full:
+                pass
+        if settings.get('webhook_enabled', False):
+            try:
+                self._webhook_queue.put_nowait((event, settings, cfg))
+                queued = True
+            except queue.Full:
+                pass
+        return queued
+
+    def enqueue_event(self, scope, src_ip, method='port_knock', raw=''):
+        """公共触发入口：投递一次敲门成功事件。
+
+        日志监听、SPA 直连等入口都走这里，返回 True 表示至少投进了一个通道。
+        """
+        event = {
+            'scope': scope,
+            'src_ip': src_ip,
+            'family': 'IPv6' if ':' in str(src_ip or '') else 'IPv4',
+            'time': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'method': method or 'port_knock',
+            'raw': raw or '',
+        }
         try:
-            self._queue.put_nowait((event, settings, cfg))
-            return True
-        except queue.Full:
+            cfg = self._config_loader() or {}
+        except Exception:
             return False
+        settings = merge_notify_config(cfg)
+        if not self.should_notify(event, settings):
+            return False
+        return self._dispatch(event, settings, cfg)
 
     def _send_one(self, event, settings, cfg):
         subject, body = format_knock_email(
@@ -430,6 +756,40 @@ class KnockNotifier:
                 continue
             event, settings, cfg = item
             self._send_one(event, settings, cfg)
+
+    def _send_webhook_one(self, event, settings, cfg):
+        """发送一次 Webhook。异常自己吞掉并记状态，绝不影响邮件通道。"""
+        stored = read_webhook_config(secret_path=self._webhook_secret_path)
+        try:
+            result = self._webhook_sender(
+                stored.get('url', ''),
+                settings.get('webhook_type', 'generic'),
+                event,
+                secret=stored.get('secret', ''),
+                host=cfg.get('router_ip4', ''),
+            )
+            with self._lock:
+                self.last_webhook_sent = {
+                    'time': event.get('time'),
+                    'src_ip': event.get('src_ip'),
+                    'scope': event.get('scope'),
+                    'type': settings.get('webhook_type', 'generic'),
+                    'status': (result or {}).get('status'),
+                }
+                self.last_webhook_error = ''
+        except Exception as e:
+            with self._lock:
+                self.last_webhook_error = str(e)
+            print('[WARN] 敲门成功 Webhook 发送失败: %s' % e, flush=True)
+
+    def _webhook_worker_loop(self):
+        while not self._stop.is_set():
+            try:
+                item = self._webhook_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            event, settings, cfg = item
+            self._send_webhook_one(event, settings, cfg)
 
     def _log_source(self):
         """日志来源：'logread'（OpenWrt）或 'journalctl'（云服务器）。
@@ -493,6 +853,11 @@ class KnockNotifier:
                 target=self._worker_loop, name='knock-notify-worker', daemon=True
             )
             self._worker_thread.start()
+        if self._webhook_thread is None or not self._webhook_thread.is_alive():
+            self._webhook_thread = threading.Thread(
+                target=self._webhook_worker_loop, name='knock-notify-webhook-worker', daemon=True
+            )
+            self._webhook_thread.start()
         if self._watcher_thread is None or not self._watcher_thread.is_alive():
             self._watcher_thread = threading.Thread(
                 target=self._watcher_loop, name='knock-notify-watcher', daemon=True
@@ -515,6 +880,8 @@ class KnockNotifier:
                 'log_source': source,
                 'last_sent': self.last_sent,
                 'last_error': self.last_error,
+                'last_webhook_sent': self.last_webhook_sent,
+                'last_webhook_error': self.last_webhook_error,
             }
 
 
@@ -539,23 +906,34 @@ def get_watcher_status():
                             and shutil.which('journalctl')) else 'logread'),
             'last_sent': None,
             'last_error': '',
+            'last_webhook_sent': None,
+            'last_webhook_error': '',
         }
     return _GLOBAL_NOTIFIER.status()
 
 
-def get_notify_view(cfg, secret_path=None):
-    """返回前端展示用的脱敏总览（绝不包含授权码明文）。"""
+def get_notify_view(cfg, secret_path=None, webhook_secret_path=None):
+    """返回前端展示用的脱敏总览（绝不包含授权码明文与 Webhook 地址明文）。"""
     settings = merge_notify_config(cfg)
+    stored = read_webhook_config(secret_path=webhook_secret_path)
     return {
         **settings,
         'password_set': has_smtp_password(secret_path=secret_path),
         'presets': SMTP_PRESETS,
+        'webhook_url_set': bool(stored.get('url')),
+        'webhook_url_masked': mask_webhook_url(stored.get('url', '')),
+        'webhook_secret_set': bool(stored.get('secret')),
+        'webhook_presets': WEBHOOK_PRESETS,
         'runtime': get_watcher_status(),
     }
 
 
-def save_notify_payload(cfg, payload, secret_path=None):
-    """处理前端保存请求：校验配置、更新 0600 授权码文件，返回更新后的 knock_notify dict。"""
+def save_notify_payload(cfg, payload, secret_path=None, webhook_secret_path=None):
+    """处理前端保存请求：校验配置、更新 0600 凭据文件，返回更新后的 knock_notify dict。
+
+    返回的 dict 只含可公开的配置项；SMTP 授权码与 Webhook 地址/加签密钥
+    都只落 0600 文件，绝不写进 config.json。
+    """
     if not isinstance(payload, dict):
         raise KnockNotifyError('请求体必须是 JSON 对象')
 
@@ -564,12 +942,29 @@ def save_notify_payload(cfg, payload, secret_path=None):
     already_has_pwd = has_smtp_password(secret_path=secret_path)
     will_have_pwd = bool(new_pwd) or (already_has_pwd and not clear_pwd)
 
-    clean = validate_notify_config(payload, password_available=will_have_pwd)
+    stored = read_webhook_config(secret_path=webhook_secret_path)
+    new_url = str(payload.get('webhook_url') or '').strip()
+    new_secret = str(payload.get('webhook_secret') or '').strip()
+    clear_wh = bool(payload.get('clear_webhook', False))
+    url_available = bool(new_url) or (bool(stored.get('url')) and not clear_wh)
+
+    clean = validate_notify_config(
+        payload, password_available=will_have_pwd, webhook_url_available=url_available
+    )
 
     if clear_pwd and not new_pwd:
         clear_smtp_password(secret_path=secret_path)
     elif new_pwd:
         write_smtp_password(new_pwd, secret_path=secret_path)
+
+    if clear_wh and not new_url:
+        clear_webhook_config(secret_path=webhook_secret_path)
+    elif new_url or new_secret:
+        write_webhook_config(
+            new_url or stored.get('url', ''),
+            new_secret or stored.get('secret', ''),
+            secret_path=webhook_secret_path,
+        )
 
     return clean
 
@@ -607,5 +1002,38 @@ def send_test_email(cfg, override=None, secret_path=None):
         'to': clean['to_email'] or clean['smtp_user'],
         'smtp_host': clean['smtp_host'],
         'smtp_port': clean['smtp_port'],
+        'time': now_str,
+    }
+
+
+def send_test_webhook(cfg, override=None, secret_path=None):
+    """发送测试 Webhook，支持未保存前直接拿表单值测试。"""
+    stored = read_webhook_config(secret_path=secret_path)
+    raw = override if isinstance(override, dict) else {}
+
+    wtype = str(raw.get('webhook_type') or 'generic').strip().lower()
+    if wtype not in WEBHOOK_TYPES:
+        raise KnockNotifyError('Webhook 平台只允许 %s' % ' / '.join(WEBHOOK_TYPES))
+
+    url = validate_webhook_url(
+        str(raw.get('webhook_url') or stored.get('url') or '').strip()
+    )
+    secret = str(raw.get('webhook_secret') or stored.get('secret') or '').strip()
+
+    now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    event = {
+        'scope': 'TEST',
+        'src_ip': '0.0.0.0',
+        'family': 'IPv4',
+        'time': now_str,
+        'method': 'port_knock',
+    }
+    result = send_webhook(
+        url, wtype, event, secret=secret, host=(cfg or {}).get('router_ip4', '')
+    )
+    return {
+        'type': wtype,
+        'url_masked': mask_webhook_url(url),
+        'status': result.get('status'),
         'time': now_str,
     }

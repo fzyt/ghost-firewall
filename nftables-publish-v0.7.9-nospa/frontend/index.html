@@ -930,12 +930,12 @@
           <span x-text="saving ? '保存中...' : '保存配置'"></span>
         </button>
 
-        <!-- 敲门成功邮件通知 -->
+        <!-- 敲门成功通知（邮件与 Webhook 两个通道可独立开关，也可以同时开） -->
         <div class="bg-gray-50 border rounded-lg p-5 mt-8 space-y-4">
           <div class="flex items-center justify-between flex-wrap gap-2">
             <div>
-              <h2 class="text-base font-semibold">敲门成功邮件通知（SMTP）</h2>
-              <p class="text-xs text-gray-500">检测到端口敲门验证成功时自动发邮件提醒（支持 QQ 邮箱 16 位授权码，无需本地邮件服务器）</p>
+              <h2 class="text-base font-semibold">敲门成功通知</h2>
+              <p class="text-xs text-gray-500">检测到端口敲门验证成功时提醒。邮件与 Webhook 两个通道可单独开启，也可以同时开启。</p>
             </div>
             <button type="button" @click="loadKnockNotify()" :disabled="knockNotify.loading"
               class="px-2.5 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
@@ -943,109 +943,171 @@
             </button>
           </div>
 
-          <div class="flex items-center justify-between">
-            <div>
-              <label class="text-sm font-medium">启用邮件通知</label>
-              <p class="text-xs text-gray-500">开启后由后台实时监听敲门成功日志并异步发信</p>
+          <!-- 通道一：邮件（SMTP） -->
+          <div class="bg-white border rounded-lg p-4 space-y-4">
+            <div class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium">邮件通知（SMTP）</label>
+                <p class="text-xs text-gray-500">用邮箱接收敲门成功提醒（支持 QQ 邮箱 16 位授权码，无需本地邮件服务器）</p>
+              </div>
+              <button type="button" @click="knockNotify.enabled = !knockNotify.enabled"
+                :class="knockNotify.enabled ? 'bg-black' : 'bg-gray-300'"
+                class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+                <span :class="knockNotify.enabled ? 'translate-x-5' : 'translate-x-0.5'"
+                  class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+              </button>
             </div>
-            <button type="button" @click="knockNotify.enabled = !knockNotify.enabled"
-              :class="knockNotify.enabled ? 'bg-black' : 'bg-gray-300'"
-              class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
-              <span :class="knockNotify.enabled ? 'translate-x-5' : 'translate-x-0.5'"
-                class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
-            </button>
+
+            <div class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium">仅通知外网（WAN）敲门</label>
+                <p class="text-xs text-gray-500">推荐开启，忽略内网 LAN 敲门以减少打扰</p>
+              </div>
+              <button type="button" @click="knockNotify.wan_only = !knockNotify.wan_only"
+                :class="knockNotify.wan_only ? 'bg-black' : 'bg-gray-300'"
+                class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+                <span :class="knockNotify.wan_only ? 'translate-x-5' : 'translate-x-0.5'"
+                  class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+              </button>
+            </div>
+
+            <div>
+              <label class="text-xs font-medium text-gray-600 block mb-1.5">快捷预设</label>
+              <div class="flex flex-wrap gap-2">
+                <template x-for="p in knockNotify.presets" :key="p.id">
+                  <button type="button" @click="applySmtpPreset(p)"
+                    class="px-2.5 py-1 text-xs border rounded bg-white hover:bg-gray-100"
+                    x-text="p.name"></button>
+                </template>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label class="block text-sm font-medium mb-1">SMTP 服务器</label>
+                <input type="text" x-model="knockNotify.smtp_host" placeholder="smtp.qq.com"
+                  class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">端口</label>
+                <input type="number" x-model.number="knockNotify.smtp_port" min="1" max="65535" placeholder="465"
+                  class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">加密方式</label>
+                <select x-model="knockNotify.smtp_security"
+                  class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
+                  <option value="ssl">SSL/TLS（端口 465，QQ 邮箱推荐）</option>
+                  <option value="starttls">STARTTLS（端口 587）</option>
+                  <option value="plain">不加密（仅内网中继）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-sm font-medium mb-1">发件邮箱</label>
+                <input type="email" x-model="knockNotify.smtp_user" placeholder="12345678@qq.com"
+                  class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">
+                  SMTP 授权码
+                  <span class="text-xs font-normal text-green-600 ml-1" x-show="knockNotify.password_set">（已保存，留空保持不变）</span>
+                </label>
+                <input type="password" x-model="knockNotify.smtp_password" autocomplete="new-password"
+                  :placeholder="knockNotify.password_set ? '已设置，留空不修改' : 'QQ 邮箱 16 位授权码（非登录密码）'"
+                  class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
+                <p class="text-xs text-gray-400 mt-1">授权码单独保存在 0600 凭据文件中，不写入配置文件，不回显明文。</p>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-sm font-medium mb-1">收件邮箱（留空默认发给发件邮箱自己）</label>
+                <input type="email" x-model="knockNotify.to_email" placeholder="留空 = 发给自己"
+                  class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">同 IP 防刷冷却（秒）</label>
+                <input type="number" x-model.number="knockNotify.cooldown_seconds" min="0" max="86400"
+                  class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
+              </div>
+            </div>
+
+            <div class="flex items-center gap-3 flex-wrap">
+              <button type="button" @click="testKnockNotify()" :disabled="knockNotify.testing"
+                class="px-4 py-2 border border-black rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+                <span x-text="knockNotify.testing ? '发送中...' : '发送测试邮件'"></span>
+              </button>
+              <div x-show="knockNotify.testResult" class="text-xs p-2.5 rounded border"
+                :class="knockNotify.testResult && knockNotify.testResult.ok ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-700'"
+                x-text="knockNotify.testResult ? knockNotify.testResult.message : ''"></div>
+            </div>
           </div>
 
-          <div class="flex items-center justify-between">
-            <div>
-              <label class="text-sm font-medium">仅通知外网（WAN）敲门</label>
-              <p class="text-xs text-gray-500">推荐开启，忽略内网 LAN 敲门以减少打扰</p>
+          <!-- 通道二：Webhook -->
+          <div class="bg-white border rounded-lg p-4 space-y-4">
+            <div class="flex items-center justify-between">
+              <div>
+                <label class="text-sm font-medium">Webhook 通知</label>
+                <p class="text-xs text-gray-500">把敲门成功事件推送到钉钉 / 飞书 / 企业微信 / Bark 或自己的接口</p>
+              </div>
+              <button type="button" @click="knockNotify.webhook_enabled = !knockNotify.webhook_enabled"
+                :class="knockNotify.webhook_enabled ? 'bg-black' : 'bg-gray-300'"
+                class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+                <span :class="knockNotify.webhook_enabled ? 'translate-x-5' : 'translate-x-0.5'"
+                  class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+              </button>
             </div>
-            <button type="button" @click="knockNotify.wan_only = !knockNotify.wan_only"
-              :class="knockNotify.wan_only ? 'bg-black' : 'bg-gray-300'"
-              class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
-              <span :class="knockNotify.wan_only ? 'translate-x-5' : 'translate-x-0.5'"
-                class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
-            </button>
-          </div>
 
-          <div>
-            <label class="text-xs font-medium text-gray-600 block mb-1.5">快捷预设</label>
-            <div class="flex flex-wrap gap-2">
-              <template x-for="p in knockNotify.presets" :key="p.id">
-                <button type="button" @click="applySmtpPreset(p)"
-                  class="px-2.5 py-1 text-xs border rounded bg-white hover:bg-gray-100"
-                  x-text="p.name"></button>
-              </template>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-sm font-medium mb-1">推送平台</label>
+                <select x-model="knockNotify.webhook_type"
+                  class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
+                  <template x-for="p in knockNotify.webhook_presets" :key="p.id">
+                    <option :value="p.id" x-text="p.name"></option>
+                  </template>
+                </select>
+                <p class="text-xs text-gray-400 mt-1">钉钉与飞书支持加签；企业微信与 Bark 不需要加签密钥。</p>
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">Webhook 地址</label>
+                <input type="text" x-model="knockNotify.webhook_url"
+                  :placeholder="knockNotify.webhook_url_set ? ('已保存：' + knockNotify.webhook_url_masked + '，留空保持不变') : 'https://oapi.dingtalk.com/robot/send?access_token=...'"
+                  class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
+                <p class="text-xs text-gray-400 mt-1">只允许 http:// 或 https://；地址单独保存在 0600 凭据文件里，不写入配置文件、不回显明文。</p>
+              </div>
             </div>
-          </div>
 
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label class="block text-sm font-medium mb-1">SMTP 服务器</label>
-              <input type="text" x-model="knockNotify.smtp_host" placeholder="smtp.qq.com"
-                class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
-            </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">端口</label>
-              <input type="number" x-model.number="knockNotify.smtp_port" min="1" max="65535" placeholder="465"
-                class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
-            </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">加密方式</label>
-              <select x-model="knockNotify.smtp_security"
-                class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
-                <option value="ssl">SSL/TLS（端口 465，QQ 邮箱推荐）</option>
-                <option value="starttls">STARTTLS（端口 587）</option>
-                <option value="plain">不加密（仅内网中继）</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-sm font-medium mb-1">发件邮箱</label>
-              <input type="email" x-model="knockNotify.smtp_user" placeholder="12345678@qq.com"
-                class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
-            </div>
             <div>
               <label class="block text-sm font-medium mb-1">
-                SMTP 授权码
-                <span class="text-xs font-normal text-green-600 ml-1" x-show="knockNotify.password_set">（已保存，留空保持不变）</span>
+                加签密钥（可选）
+                <span class="text-xs font-normal text-green-600 ml-1" x-show="knockNotify.webhook_secret_set">（已保存，留空保持不变）</span>
               </label>
-              <input type="password" x-model="knockNotify.smtp_password" autocomplete="new-password"
-                :placeholder="knockNotify.password_set ? '已设置，留空不修改' : 'QQ 邮箱 16 位授权码（非登录密码）'"
+              <input type="password" x-model="knockNotify.webhook_secret" autocomplete="new-password"
+                :placeholder="knockNotify.webhook_secret_set ? '已设置，留空不修改' : '钉钉 / 飞书机器人的加签密钥（其它平台留空）'"
                 class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
-              <p class="text-xs text-gray-400 mt-1">授权码单独保存在 0600 凭据文件中，不写入配置文件，不回显明文。</p>
             </div>
-          </div>
 
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-sm font-medium mb-1">收件邮箱（留空默认发给发件邮箱自己）</label>
-              <input type="email" x-model="knockNotify.to_email" placeholder="留空 = 发给自己"
-                class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
-            </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">同 IP 防刷冷却（秒）</label>
-              <input type="number" x-model.number="knockNotify.cooldown_seconds" min="0" max="86400"
-                class="w-full border rounded px-3 py-2 text-sm font-mono bg-white focus:outline-none focus:border-black">
+            <div class="flex items-center gap-3 flex-wrap">
+              <button type="button" @click="testKnockWebhook()" :disabled="knockNotify.webhook_testing"
+                class="px-4 py-2 border border-black rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+                <span x-text="knockNotify.webhook_testing ? '发送中...' : '发送测试 Webhook'"></span>
+              </button>
+              <div x-show="knockNotify.webhook_test_result" class="text-xs p-2.5 rounded border"
+                :class="knockNotify.webhook_test_result && knockNotify.webhook_test_result.ok ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-700'"
+                x-text="knockNotify.webhook_test_result ? knockNotify.webhook_test_result.message : ''"></div>
             </div>
           </div>
 
           <div x-show="knockNotify.error" class="text-xs text-red-600" x-text="knockNotify.error"></div>
-          <div x-show="knockNotify.testResult" class="text-xs p-2.5 rounded border"
-            :class="knockNotify.testResult && knockNotify.testResult.ok ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-700'"
-            x-text="knockNotify.testResult ? knockNotify.testResult.message : ''"></div>
 
           <div class="flex items-center gap-3 flex-wrap pt-1">
             <button type="button" @click="saveKnockNotify()" :disabled="knockNotify.saving"
               class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
-              <span x-text="knockNotify.saving ? '保存中...' : '保存邮件通知配置'"></span>
-            </button>
-            <button type="button" @click="testKnockNotify()" :disabled="knockNotify.testing"
-              class="px-4 py-2 border border-black rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
-              <span x-text="knockNotify.testing ? '发送中...' : '发送测试邮件'"></span>
+              <span x-text="knockNotify.saving ? '保存中...' : '保存通知配置'"></span>
             </button>
           </div>
         </div>

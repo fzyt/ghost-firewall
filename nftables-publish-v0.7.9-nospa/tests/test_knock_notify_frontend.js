@@ -34,6 +34,15 @@ check('包含保存邮件通知与发送测试邮件按钮',
   INDEX_HTML.includes('@click="saveKnockNotify()"') && INDEX_HTML.includes('@click="testKnockNotify()"'));
 check('包含授权码输入框且绑定 knockNotify.smtp_password',
   INDEX_HTML.includes('x-model="knockNotify.smtp_password"'));
+check('Webhook 区块含启用开关、平台下拉、地址与加签密钥输入框',
+  INDEX_HTML.includes('@click="knockNotify.webhook_enabled = !knockNotify.webhook_enabled"')
+  && INDEX_HTML.includes('x-model="knockNotify.webhook_type"')
+  && INDEX_HTML.includes('x-model="knockNotify.webhook_url"')
+  && INDEX_HTML.includes('x-model="knockNotify.webhook_secret"'));
+check('Webhook 平台下拉用 webhook_presets 且带 :key="p.id"',
+  INDEX_HTML.includes('x-for="p in knockNotify.webhook_presets" :key="p.id"'));
+check('包含发送测试 Webhook 按钮',
+  INDEX_HTML.includes('@click="testKnockWebhook()"'));
 
 console.log('\n=== 2. 前端逻辑行为测试 ===');
 const calls = [];
@@ -93,6 +102,12 @@ app.showToast = () => {};
         cooldown_seconds: 60,
         password_set: true,
         presets: [{ id: 'qq', name: 'QQ 邮箱', smtp_host: 'smtp.qq.com', smtp_port: 465, smtp_security: 'ssl' }],
+        webhook_enabled: true,
+        webhook_type: 'dingtalk',
+        webhook_url_set: true,
+        webhook_url_masked: 'https://oapi.dingtalk.com/***',
+        webhook_secret_set: true,
+        webhook_presets: [{ id: 'generic', name: '通用 Webhook' }, { id: 'dingtalk', name: '钉钉机器人' }],
       },
     },
   };
@@ -100,6 +115,15 @@ app.showToast = () => {};
   await app.loadKnockNotify();
   check('loadKnockNotify 正确填充配置与 password_set',
     app.knockNotify.loaded === true && app.knockNotify.smtp_user === '123456@qq.com' && app.knockNotify.password_set === true);
+  check('loadKnockNotify 填充 Webhook 开关、平台与脱敏地址',
+    app.knockNotify.webhook_enabled === true
+    && app.knockNotify.webhook_type === 'dingtalk'
+    && app.knockNotify.webhook_url_set === true
+    && app.knockNotify.webhook_url_masked === 'https://oapi.dingtalk.com/***'
+    && app.knockNotify.webhook_secret_set === true
+    && app.knockNotify.webhook_presets.length === 2
+    && app.knockNotify.webhook_url === ''
+    && app.knockNotify.webhook_secret === '');
 
   app.applySmtpPreset({ smtp_host: 'smtp.163.com', smtp_port: 465, smtp_security: 'ssl' });
   check('applySmtpPreset 正确切换预设服务器',
@@ -122,9 +146,51 @@ app.showToast = () => {};
     app.knockNotify.testResult && app.knockNotify.testResult.ok === true && app.knockNotify.testResult.message.includes('123456@qq.com'));
 
   app.knockNotify.smtp_password = 'temp-unsaved-secret';
+  app.knockNotify.webhook_secret = 'temp-unsaved-webhook-secret';
   app.clearSensitiveState();
   check('clearSensitiveState 登出时清空未保存的 SMTP 授权码',
     app.knockNotify.smtp_password === '');
+  check('clearSensitiveState 登出时清空未保存的 Webhook 加签密钥',
+    app.knockNotify.webhook_secret === '');
+
+  mockResponses['POST /api/knock-notify/config'] = {
+    body: {
+      success: true,
+      data: {
+        password_set: true,
+        webhook_url_set: true,
+        webhook_url_masked: 'https://oapi.dingtalk.com/***',
+        webhook_secret_set: true,
+      },
+    },
+  };
+  app.knockNotify.webhook_enabled = true;
+  app.knockNotify.webhook_type = 'dingtalk';
+  app.knockNotify.webhook_url = 'https://oapi.dingtalk.com/robot/send?access_token=abc';
+  app.knockNotify.webhook_secret = 'sign-secret';
+  await app.saveKnockNotify();
+  check('saveKnockNotify 提交 Webhook 开关/平台/地址/密钥并清空浏览器明文',
+    calls.some(c => c.method === 'POST' && c.url === '/api/knock-notify/config'
+      && c.body && c.body.webhook_enabled === true
+      && c.body.webhook_type === 'dingtalk'
+      && c.body.webhook_url === 'https://oapi.dingtalk.com/robot/send?access_token=abc'
+      && c.body.webhook_secret === 'sign-secret')
+    && app.knockNotify.webhook_url === ''
+    && app.knockNotify.webhook_secret === ''
+    && app.knockNotify.webhook_url_masked === 'https://oapi.dingtalk.com/***');
+
+  mockResponses['POST /api/knock-notify/test-webhook'] = {
+    body: { success: true, data: { type: 'dingtalk', status: 200 } },
+  };
+  app.knockNotify.webhook_type = 'dingtalk';
+  app.knockNotify.webhook_url = 'https://oapi.dingtalk.com/robot/send?access_token=abc';
+  await app.testKnockWebhook();
+  check('testKnockWebhook 调测试端点并记录结果',
+    calls.some(c => c.method === 'POST' && c.url === '/api/knock-notify/test-webhook'
+      && c.body && c.body.webhook_type === 'dingtalk')
+    && app.knockNotify.webhook_test_result
+    && app.knockNotify.webhook_test_result.ok === true
+    && app.knockNotify.webhook_test_result.message.includes('dingtalk'));
 
   console.log(`\n合计: ✅ ${pass}   ❌ ${fail}`);
   process.exit(fail === 0 ? 0 : 1);

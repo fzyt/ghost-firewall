@@ -16504,6 +16504,32 @@ def api_knock_notify_test():
     return jsonify({'success': True, 'data': res})
 
 
+@app.route('/api/knock-notify/test-webhook', methods=['POST'])
+def api_knock_notify_test_webhook():
+    """发送测试 Webhook，验证地址、平台负载与加签是否可用（不回显地址明文）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED', 'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    override = body if isinstance(body, dict) else None
+    try:
+        cfg = load_config()
+        res = knock_notify.send_test_webhook(cfg, override=override)
+    except knock_notify.KnockNotifyError as e:
+        return jsonify({
+            'success': False,
+            'code': 'KNOCK_WEBHOOK_TEST_FAILED',
+            'message': str(e),
+        }), 400
+    except Exception as e:
+        print(f'[ERROR] 发送测试 Webhook 异常: {type(e).__name__}: {e}', flush=True)
+        return jsonify({
+            'success': False,
+            'code': 'KNOCK_WEBHOOK_TEST_FAILED',
+            'message': '发送测试 Webhook 失败，详情请查看面板日志',
+        }), 500
+    return jsonify({'success': True, 'data': res})
+
+
 @app.route('/api/rules/health', methods=['GET'])
 def rules_health():
     """返回当前 nftables ruleset 健康状态（前端可查询/展示）

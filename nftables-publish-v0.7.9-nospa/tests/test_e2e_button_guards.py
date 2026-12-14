@@ -236,10 +236,14 @@ EXPECT = {
     'loadDnsConfig':      ('normal', '刷新状态'),
     'applyDnsPreset':     ('normal', '阿里 DNS'),
     'runDnsTest':         ('normal', '测试解析'),
-    'saveKnockNotify':    ('des', '保存邮件通知配置'),
+    'saveKnockNotify':    ('des', '保存通知配置'),
     'loadKnockNotify':    ('normal', '刷新状态'),
     'applySmtpPreset':    ('normal', 'QQ 邮箱'),
     'testKnockNotify':    ('normal', '发送测试邮件'),
+    # testKnockWebhook 会真的往**外部**地址发一条测试消息（钉钉群 / 飞书群 /
+    # Bark 设备…），真机 e2e 默认档点下去会污染真实群 ⇒ 破坏性档。
+    # 中文标签「发送测试 Webhook」没有破坏性关键词 ⇒ 判据靠**英文动作名**。
+    'testKnockWebhook':   ('des', '发送测试 Webhook'),
     # 只读与开窗 ⇒ 普通档
     'loadPublicIp':       ('normal', '查询'),
     'openDhcpHostForm':   ('normal', '新增静态绑定'),

@@ -181,6 +181,16 @@ function app() {
       cooldown_seconds: 60,
       presets: [],
       runtime: null,
+      webhook_enabled: false,
+      webhook_type: 'generic',
+      webhook_url: '',
+      webhook_secret: '',
+      webhook_url_set: false,
+      webhook_url_masked: '',
+      webhook_secret_set: false,
+      webhook_presets: [],
+      webhook_testing: false,
+      webhook_test_result: null,
     },
     loading: false,
     saving: false,
@@ -620,6 +630,7 @@ function app() {
       if (this.knockNotify) {
         this.knockNotify.smtp_password = '';
         this.knockNotify.clear_password = false;
+        this.knockNotify.webhook_secret = '';
       }
       this.pwModal = { show: false, old_password: '', new_password: '', confirm_password: '', loading: false, error: '' };
     },
@@ -2252,6 +2263,14 @@ function app() {
         this.knockNotify.clear_password = false;
         this.knockNotify.presets = d.presets || [];
         this.knockNotify.runtime = d.runtime || null;
+        this.knockNotify.webhook_enabled = !!d.webhook_enabled;
+        this.knockNotify.webhook_type = d.webhook_type || 'generic';
+        this.knockNotify.webhook_url = '';
+        this.knockNotify.webhook_secret = '';
+        this.knockNotify.webhook_url_set = !!d.webhook_url_set;
+        this.knockNotify.webhook_url_masked = d.webhook_url_masked || '';
+        this.knockNotify.webhook_secret_set = !!d.webhook_secret_set;
+        this.knockNotify.webhook_presets = d.webhook_presets || [];
         this.knockNotify.loaded = true;
       } catch (e) {
         this.knockNotify.error = e.message || '加载邮件通知配置失败';
@@ -2282,9 +2301,18 @@ function app() {
           to_email: (this.knockNotify.to_email || '').trim(),
           cooldown_seconds: Number(this.knockNotify.cooldown_seconds || 0),
           clear_password: !!this.knockNotify.clear_password,
+          webhook_enabled: !!this.knockNotify.webhook_enabled,
+          webhook_type: this.knockNotify.webhook_type || 'generic',
         };
         if ((this.knockNotify.smtp_password || '').trim()) {
           payload.smtp_password = this.knockNotify.smtp_password.trim();
+        }
+        // Webhook 地址与加签密钥是凭据：只在用户新填了值时才提交
+        if ((this.knockNotify.webhook_url || '').trim()) {
+          payload.webhook_url = this.knockNotify.webhook_url.trim();
+        }
+        if ((this.knockNotify.webhook_secret || '').trim()) {
+          payload.webhook_secret = this.knockNotify.webhook_secret.trim();
         }
         const r = await api.post('/api/knock-notify/config', payload);
         const d = unwrap(r) || {};
@@ -2292,9 +2320,14 @@ function app() {
         this.knockNotify.smtp_password = '';
         this.knockNotify.clear_password = false;
         this.knockNotify.runtime = d.runtime || this.knockNotify.runtime;
-        this.showToast('敲门邮件通知配置已保存', 'success');
+        this.knockNotify.webhook_url_set = !!d.webhook_url_set;
+        this.knockNotify.webhook_url_masked = d.webhook_url_masked || '';
+        this.knockNotify.webhook_secret_set = !!d.webhook_secret_set;
+        this.knockNotify.webhook_url = '';
+        this.knockNotify.webhook_secret = '';
+        this.showToast('敲门通知配置已保存', 'success');
       } catch (e) {
-        this.knockNotify.error = e.message || '保存邮件通知配置失败';
+        this.knockNotify.error = e.message || '保存通知配置失败';
         this.showToast(this.knockNotify.error, 'error');
       } finally {
         this.knockNotify.saving = false;
@@ -2332,6 +2365,38 @@ function app() {
         this.showToast(this.knockNotify.testResult.message, 'error');
       } finally {
         this.knockNotify.testing = false;
+      }
+    },
+
+    async testKnockWebhook() {
+      if (this.knockNotify.webhook_testing) return;
+      this.knockNotify.webhook_testing = true;
+      this.knockNotify.webhook_test_result = null;
+      this.knockNotify.error = '';
+      try {
+        const payload = {
+          webhook_type: this.knockNotify.webhook_type || 'generic',
+          webhook_url: (this.knockNotify.webhook_url || '').trim(),
+        };
+        if ((this.knockNotify.webhook_secret || '').trim()) {
+          payload.webhook_secret = this.knockNotify.webhook_secret.trim();
+        }
+        const r = await api.post('/api/knock-notify/test-webhook', payload);
+        const d = unwrap(r) || {};
+        this.knockNotify.webhook_test_result = {
+          ok: true,
+          message: '测试 Webhook 已发送（' + (d.type || payload.webhook_type)
+            + '，HTTP ' + (d.status || 200) + '）',
+        };
+        this.showToast(this.knockNotify.webhook_test_result.message, 'success');
+      } catch (e) {
+        this.knockNotify.webhook_test_result = {
+          ok: false,
+          message: e.message || '发送测试 Webhook 失败',
+        };
+        this.showToast(this.knockNotify.webhook_test_result.message, 'error');
+      } finally {
+        this.knockNotify.webhook_testing = false;
       }
     },
 
