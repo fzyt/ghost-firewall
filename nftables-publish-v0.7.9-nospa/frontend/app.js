@@ -92,6 +92,7 @@ function app() {
       { id: 'network', label: '网络接口', openwrtOnly: true },
       { id: 'knock', label: '端口敲门' },
       { id: 'ports', label: '端口转发', openwrtOnly: true },
+      { id: 'wg-vpn', label: 'WireGuard VPN' },
       { id: 'trust', label: '信任IP' },
       { id: 'logs', label: '日志开关' },
       { id: 'syslog', label: '系统日志' },
@@ -214,6 +215,52 @@ function app() {
       // 用空对象而不是 null：x-model 会去读 generated.key_b64，
       // null 会让 Alpine 每次求值都抛 TypeError（页一开就报表达式错误）。
       generated: { key_b64: '', hmac_key_b64: '', fwknoprc: '', client_command: '' },
+    },
+    // WireGuard VPN（/api/wg/*）。qrModal 里的客户端配置是明文，
+    // 登出时由 clearSensitiveState() 一并清空。
+    wg: {
+      loading: false,
+      loaded: false,
+      saving: false,
+      adding: false,
+      error: '',
+      message: '',
+      warning: '',
+      enabled: false,
+      interface: 'wg0',
+      port: 51820,
+      address: '10.66.0.1/24',
+      endpoint: '',
+      mtu: 1420,
+      dns: '',
+      access_mode: 'direct',
+      allow_panel: true,
+      peers: [],
+      keys_set: false,
+      server_public_key: '',
+      env: { platform: '', wg_installed: false, ip_installed: false, ready: false, install_hint: '' },
+      suggested_endpoint: '',
+      status: {
+        loaded: false,
+        enabled: false,
+        running: false,
+        interface: 'wg0',
+        port: 51820,
+        peers: [],
+        online_count: 0,
+        peer_count: 0,
+        error: '',
+      },
+      newPeer: { name: '', allowed_mode: 'lan' },
+      qrModal: {
+        show: false,
+        loading: false,
+        error: '',
+        peer_id: '',
+        peer_name: '',
+        client_conf: '',
+        qr_data_uri: '',
+      },
     },
     loading: false,
     saving: false,
@@ -496,6 +543,11 @@ function app() {
       await this.loadConfig();
       await this.loadSpaConfig();
       await this.loadNetworkConfig();
+      // 默认页「当前连接」与 WireGuard 在线设备需要 deviceInfo / wg 状态；
+      // 放在防火墙状态四行锚点之后，不打乱默认页首屏顺序。
+      await this.loadDeviceInfo();
+      await this.loadWgConfig();
+      await this.loadWgStatus();
       await this.loadLanMembers();
       await this.loadInterfaces();
       await this.loadLogdConfig();
@@ -657,6 +709,10 @@ function app() {
         this.knockNotify.webhook_secret = '';
       }
       this.pwModal = { show: false, old_password: '', new_password: '', confirm_password: '', loading: false, error: '' };
+      this.wg.qrModal = {
+        show: false, loading: false, error: '',
+        peer_id: '', peer_name: '', client_conf: '', qr_data_uri: '',
+      };
     },
 
     async loadAllData() {
@@ -672,6 +728,9 @@ function app() {
       // 规则预览走的是 x-init，而 x-init 在未登录时就被守卫挡掉了，
       // 登录后需要在这里补一次，否则进防火墙页看到的是空预览。
       try { await this.loadRules(); } catch (_) {}
+      try { await this.loadDeviceInfo(); } catch (_) {}
+      try { await this.loadWgConfig(); } catch (_) {}
+      try { await this.loadWgStatus(); } catch (_) {}
     },
 
     // 改 log_size 会吃掉多少内存、能多装多少行。
@@ -2365,6 +2424,294 @@ function app() {
     clearGeneratedSpaKeys() {
       this.spa.generated = { key_b64: '', hmac_key_b64: '', fwknoprc: '', client_command: '' };
       this.spa.message = '已清空页面中的密钥明文显示';
+    },
+
+    // ── WireGuard VPN（/api/wg/*）────────────────────────────────
+    async loadWgConfig() {
+      if (this.wg.loading) return;
+      this.wg.loading = true;
+      this.wg.error = '';
+      try {
+        const r = await api.get('/api/wg/config');
+        const d = unwrap(r);
+        this.wg.enabled = !!d.enabled;
+        this.wg.interface = d.interface || 'wg0';
+        this.wg.port = Number(d.port || 51820);
+        this.wg.address = d.address || '10.66.0.1/24';
+        this.wg.endpoint = d.endpoint || '';
+        this.wg.mtu = Number(d.mtu || 1420);
+        this.wg.dns = d.dns || '';
+        this.wg.access_mode = d.access_mode === 'knock_required' ? 'knock_required' : 'direct';
+        this.wg.allow_panel = d.allow_panel !== false;
+        this.wg.peers = Array.isArray(d.peers) ? d.peers : [];
+        this.wg.keys_set = !!d.keys_set;
+        this.wg.server_public_key = d.server_public_key || '';
+        this.wg.env = d.env || this.wg.env;
+        this.wg.suggested_endpoint = d.suggested_endpoint || '';
+        if (d.runtime && typeof d.runtime === 'object') {
+          this.wg.status = {
+            ...this.wg.status,
+            loaded: true,
+            enabled: !!this.wg.enabled,
+            running: !!d.runtime.running,
+            interface: d.runtime.interface || this.wg.interface,
+            port: this.wg.port,
+            peers: Array.isArray(d.runtime.peers) ? d.runtime.peers : [],
+            online_count: Number(d.runtime.online_count || 0),
+            peer_count: Number(d.runtime.peer_count || 0),
+            error: d.runtime.error || '',
+          };
+        }
+        this.wg.loaded = true;
+      } catch (e) {
+        this.wg.error = e.message || '读取 WireGuard 配置失败';
+      } finally {
+        this.wg.loading = false;
+      }
+    },
+
+    async loadWgStatus() {
+      try {
+        const r = await api.get('/api/wg/status');
+        const d = unwrap(r);
+        const peers = Array.isArray(d.peers) ? d.peers : [];
+        this.wg.status = {
+          ...this.wg.status,
+          loaded: true,
+          enabled: !!d.enabled,
+          running: !!d.running,
+          interface: d.interface || this.wg.interface || 'wg0',
+          port: this.wg.port || 51820,
+          peers: peers,
+          online_count: Number(d.online_count || 0),
+          peer_count: Number(d.peer_count || peers.length),
+          error: d.error || '',
+        };
+      } catch (e) {
+        this.wg.status = {
+          ...this.wg.status,
+          loaded: true,
+          error: e.message || '读取 WireGuard 状态失败',
+        };
+      }
+    },
+
+    applySuggestedWgEndpoint() {
+      if (!this.wg.suggested_endpoint) return;
+      this.wg.endpoint = this.wg.suggested_endpoint;
+    },
+
+    async saveWgConfig() {
+      if (this.wg.saving) return;
+      this.wg.saving = true;
+      this.wg.error = '';
+      this.wg.message = '';
+      this.wg.warning = '';
+      try {
+        const r = await api.post('/api/wg/config', {
+          enabled: !!this.wg.enabled,
+          interface: this.wg.interface,
+          port: Number(this.wg.port || 0),
+          address: this.wg.address,
+          endpoint: this.wg.endpoint,
+          mtu: Number(this.wg.mtu || 0),
+          dns: this.wg.dns,
+          access_mode: this.wg.access_mode === 'knock_required' ? 'knock_required' : 'direct',
+          allow_panel: !!this.wg.allow_panel,
+        });
+        const d = unwrap(r);
+        if (d.enabled !== undefined) this.wg.enabled = !!d.enabled;
+        this.wg.keys_set = d.keys_set !== undefined ? !!d.keys_set : this.wg.keys_set;
+        this.wg.server_public_key = d.server_public_key || this.wg.server_public_key;
+        this.wg.suggested_endpoint = d.suggested_endpoint || this.wg.suggested_endpoint;
+        this.wg.warning = d.warning || '';
+        this.wg.message = d.warning || 'WireGuard 配置已保存';
+        this.showToast(d.warning ? 'WireGuard 配置已保存（有提示）' : 'WireGuard 配置已保存',
+          d.warning ? 'warning' : 'success');
+        await this.loadWgStatus();
+      } catch (e) {
+        this.wg.error = e.message || '保存 WireGuard 配置失败';
+        this.showToast(this.wg.error, 'error');
+      } finally {
+        this.wg.saving = false;
+      }
+    },
+
+    async addWgPeer() {
+      if (this.wg.adding) return;
+      const name = String(this.wg.newPeer.name || '').trim();
+      if (!name) {
+        this.showToast('请输入设备备注名', 'error');
+        return;
+      }
+      this.wg.adding = true;
+      this.wg.error = '';
+      this.wg.message = '';
+      try {
+        const r = await api.post('/api/wg/peers', {
+          name: name,
+          allowed_mode: this.wg.newPeer.allowed_mode === 'all' ? 'all' : 'lan',
+        });
+        const d = unwrap(r);
+        if (d.peer) this.wg.peers = (this.wg.peers || []).concat([d.peer]);
+        this.wg.newPeer.name = '';
+        this.wg.warning = d.warning || '';
+        this.wg.message = d.warning || '设备已添加';
+        if (d.client_conf || d.qr_data_uri) {
+          this.wg.qrModal = {
+            show: true,
+            loading: false,
+            error: '',
+            peer_id: (d.peer && d.peer.id) || '',
+            peer_name: (d.peer && d.peer.name) || name,
+            client_conf: d.client_conf || '',
+            qr_data_uri: d.qr_data_uri || '',
+          };
+        }
+        this.showToast('设备已添加', 'success');
+        await this.loadWgStatus();
+      } catch (e) {
+        this.wg.error = e.message || '添加设备失败';
+        this.showToast(this.wg.error, 'error');
+      } finally {
+        this.wg.adding = false;
+      }
+    },
+
+    async toggleWgPeer(peer) {
+      if (!peer || !peer.id) return;
+      this.wg.error = '';
+      try {
+        const r = await api.put('/api/wg/peers/' + peer.id, { enabled: !peer.enabled });
+        const d = unwrap(r);
+        const updated = d.peer || {};
+        this.wg.peers = (this.wg.peers || []).map(p => (p.id === peer.id ? { ...p, ...updated } : p));
+        this.wg.warning = d.warning || '';
+        this.showToast(updated.enabled === false ? '设备已禁用' : '设备已启用', 'success');
+      } catch (e) {
+        this.wg.error = e.message || '更新设备失败';
+        this.showToast(this.wg.error, 'error');
+      }
+    },
+
+    async deleteWgPeer(peer) {
+      if (!peer || !peer.id) return;
+      if (!confirm('确定删除设备「' + (peer.name || '') + '」？删除后其密钥立即失效，需要重新添加。')) return;
+      this.wg.error = '';
+      try {
+        const r = await api.delete('/api/wg/peers/' + peer.id);
+        const d = unwrap(r);
+        this.wg.peers = (this.wg.peers || []).filter(p => p.id !== peer.id);
+        if (this.wg.qrModal.show && this.wg.qrModal.peer_id === peer.id) {
+          this.closeWgQrModal();
+        }
+        this.wg.warning = d.warning || '';
+        this.showToast('设备已删除', 'success');
+        await this.loadWgStatus();
+      } catch (e) {
+        this.wg.error = e.message || '删除设备失败';
+        this.showToast(this.wg.error, 'error');
+      }
+    },
+
+    async openWgPeerQr(peer) {
+      if (!peer || !peer.id) return;
+      this.wg.qrModal = {
+        show: true,
+        loading: true,
+        error: '',
+        peer_id: peer.id,
+        peer_name: peer.name || '',
+        client_conf: '',
+        qr_data_uri: '',
+      };
+      try {
+        const r = await api.get('/api/wg/peers/' + peer.id + '/config');
+        const d = unwrap(r);
+        this.wg.qrModal = {
+          show: true,
+          loading: false,
+          error: '',
+          peer_id: (d.peer && d.peer.id) || peer.id,
+          peer_name: (d.peer && d.peer.name) || peer.name || '',
+          client_conf: d.client_conf || '',
+          qr_data_uri: d.qr_data_uri || '',
+        };
+        if (!d.client_conf) {
+          this.wg.qrModal.error = '尚未生成客户端配置（请先保存公网地址并启用 WireGuard）';
+        }
+      } catch (e) {
+        this.wg.qrModal = {
+          ...this.wg.qrModal,
+          show: true,
+          loading: false,
+          error: e.message || '读取设备配置失败',
+        };
+      }
+    },
+
+    closeWgQrModal() {
+      this.wg.qrModal = {
+        show: false,
+        loading: false,
+        error: '',
+        peer_id: '',
+        peer_name: '',
+        client_conf: '',
+        qr_data_uri: '',
+      };
+    },
+
+    async copyWgClientConf() {
+      const text = this.wg.qrModal.client_conf || '';
+      if (!text) {
+        this.showToast('没有可复制的配置', 'error');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        this.showToast('配置已复制', 'success');
+      } catch (e) {
+        this.showToast('复制失败，请手动选择文本复制', 'error');
+      }
+    },
+
+    downloadWgClientConf() {
+      const text = this.wg.qrModal.client_conf || '';
+      if (!text) {
+        this.showToast('没有可下载的配置', 'error');
+        return;
+      }
+      const safe = String(this.wg.qrModal.peer_name || 'wg')
+        .replace(/[^A-Za-z0-9_\-\u4e00-\u9fff]/g, '_') || 'wg';
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = safe + '.conf';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      this.showToast('配置已下载', 'success');
+    },
+
+    wgAgoText(ago) {
+      if (ago === null || ago === undefined || ago === '' || ago < 0) return '从未';
+      const n = Number(ago);
+      if (!Number.isFinite(n)) return '从未';
+      if (n < 60) return Math.floor(n) + ' 秒前';
+      if (n < 3600) return Math.floor(n / 60) + ' 分钟前';
+      if (n < 86400) return Math.floor(n / 3600) + ' 小时前';
+      return Math.floor(n / 86400) + ' 天前';
+    },
+
+    wgBytesText(bytes) {
+      const n = Number(bytes) || 0;
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+      if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+      return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
     },
 
     // ── 端口敲门成功邮件通知 ─────────────────────────────────────

@@ -149,7 +149,7 @@
       </div>
       <nav class="nf-nav">
         <template x-for="item in navItems" :key="item.id">
-          <button @click="currentNav = item.id; if (item.id === 'ddns') loadDdns(); if (item.id === 'syslog') loadSystemLogs(); if (item.id === 'lists') loadLists(); if (item.id === 'firewall-status') loadFirewallStatus(); if (item.id === 'system-info') loadDeviceInfo(); if (item.id === 'reverse-proxy') loadReverseProxy(); if (item.id === 'visitors') loadVisitors(); if (item.id === 'dns-lan') loadDnsConfig(); if (item.id === 'knock') loadKnockNotify();"
+          <button @click="currentNav = item.id; if (item.id === 'ddns') loadDdns(); if (item.id === 'syslog') loadSystemLogs(); if (item.id === 'lists') loadLists(); if (item.id === 'firewall-status') loadFirewallStatus(); if (item.id === 'system-info') loadDeviceInfo(); if (item.id === 'reverse-proxy') loadReverseProxy(); if (item.id === 'visitors') loadVisitors(); if (item.id === 'dns-lan') loadDnsConfig(); if (item.id === 'knock') loadKnockNotify(); if (item.id === 'wg-vpn') loadWgConfig();"
             :class="currentNav === item.id ? 'is-active' : ''"
             x-show="!item.openwrtOnly || !isLinuxServer()"
             class="nf-navitem">
@@ -549,18 +549,6 @@
                 </div>
               </div>
 
-              <!-- 当前活跃连接（已建立的对端） -->
-              <div class="mt-4">
-                <div class="text-xs text-gray-500 mb-1">当前连接（已建立的对端地址）</div>
-                <div x-show="!deviceInfo.data.connections || deviceInfo.data.connections.length === 0"
-                     class="text-sm text-gray-500">当前没有对外的已建立连接</div>
-                <div class="flex flex-wrap gap-1 mt-1" x-show="deviceInfo.data.connections && deviceInfo.data.connections.length">
-                  <template x-for="(c, idx) in (deviceInfo.data.connections || [])" :key="idx">
-                    <span class="text-xs bg-white border rounded px-2 py-0.5 font-mono"
-                          x-text="c.ip + ':' + c.port"></span>
-                  </template>
-                </div>
-              </div>
             </div>
 
             <!-- ── 局域网设备（ARP 在线表 + DHCP 静态绑定）────── -->
@@ -942,6 +930,102 @@
           <span x-text="saving ? '保存中...' : '保存配置'"></span>
         </button>
 
+        <!-- SPA 单包授权（fwknop 兼容）：发一个加密 UDP 包即授权，不必按序敲 4 个端口 -->
+        <div class="bg-gray-50 border rounded-lg p-5 mt-8 space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h2 class="text-base font-semibold">SPA 单包授权（fwknop 兼容）</h2>
+              <p class="text-xs text-gray-500">客户端发一个加密 UDP 包即可授权。校验通过后把来源 IP 加入白名单并限时失效，同时触发敲门成功通知。</p>
+            </div>
+            <button type="button" @click="spa.enabled = !spa.enabled"
+              :class="spa.enabled ? 'bg-black' : 'bg-gray-300'"
+              class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+              <span :class="spa.enabled ? 'translate-x-5' : 'translate-x-0.5'"
+                class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+            </button>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label class="block text-sm font-medium mb-1">UDP 监听端口</label>
+              <input type="number" x-model.number="spa.port" min="1" max="65535"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              <p class="text-xs text-gray-500 mt-1">默认 62201，避开常见扫描端口</p>
+            </div>
+            <div>
+              <label class="block text-sm font-medium mb-1">授权有效时长（秒）</label>
+              <input type="number" x-model.number="spa.allow_ttl" min="60" max="604800"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              <p class="text-xs text-gray-500 mt-1">白名单元素超时，可填 60 ~ 604800</p>
+            </div>
+            <div>
+              <label class="block text-sm font-medium mb-1">时间漂移窗口（秒）</label>
+              <input type="number" x-model.number="spa.max_skew" min="10" max="600"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              <p class="text-xs text-gray-500 mt-1">包内时间戳允许的偏差，可填 10 ~ 600</p>
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium mb-1">来源 IP 策略</label>
+            <select x-model="spa.source_ip_mode"
+              class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              <option value="source_only">仅按真实源 IP（默认，兼容旧开启）</option>
+              <option value="strict_match">严格匹配（包内 IP 必须等于真实源 IP）</option>
+              <option value="packet_ip">按包内签名 IP 放行（允许代开门）</option>
+            </select>
+            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'source_only'">忽略包里写的地址，始终按 UDP 真实来源 IP 放行（兼容旧 use_source_ip=true）。</p>
+            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'strict_match'">拒绝 0.0.0.0 / 空 IP，要求包内签名 IP 与服务端看到的真实源 IP 完全一致，可防主动中间人截包抢跑（客户端需把真实公网 IP 签入包内，如 fwknop -R）。</p>
+            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'packet_ip'">按包内签名 IP 放行，允许代他人开门；拒绝 0.0.0.0 及危险/特殊地址（兼容旧 use_source_ip=false）。</p>
+          </div>
+
+          <div class="bg-white border rounded p-3 space-y-1 text-xs text-gray-600">
+            <div>密钥状态：<span x-text="spa.keys_set ? '已设置（明文不再显示）' : '未设置，请点「生成新密钥」'"></span></div>
+            <div>监听状态：<span x-text="spa.runtime && spa.runtime.bound ? ('运行中，UDP 端口 ' + spa.runtime.port) : '未运行'"></span></div>
+            <div class="text-gray-500 break-all" x-text="spa.client_command"></div>
+          </div>
+
+          <div x-show="spa.generated.key_b64" class="bg-yellow-50 border border-yellow-200 rounded p-3 space-y-2">
+            <p class="text-xs text-yellow-800 font-medium">新密钥已写入 0600 文件。下面只显示这一次，刷新页面后不再显示明文，请立即复制保存。</p>
+            <div>
+              <label class="block text-xs font-medium text-gray-600 mb-1">key_b64</label>
+              <textarea readonly x-model="spa.generated.key_b64" rows="2"
+                autocomplete="off" spellcheck="false" autocapitalize="off"
+                class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-gray-600 mb-1">hmac_key_b64</label>
+              <textarea readonly x-model="spa.generated.hmac_key_b64" rows="2"
+                autocomplete="off" spellcheck="false" autocapitalize="off"
+                class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-gray-600 mb-1">~/.fwknoprc 片段</label>
+              <textarea readonly x-model="spa.generated.fwknoprc" rows="4"
+                autocomplete="off" spellcheck="false" autocapitalize="off"
+                class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+            </div>
+          </div>
+
+          <div x-show="spa.error" class="text-xs text-red-600" x-text="spa.error"></div>
+          <div x-show="spa.message" class="text-xs text-green-700" x-text="spa.message"></div>
+
+          <div class="flex items-center gap-3 flex-wrap pt-1">
+            <button type="button" @click="saveSpaConfig()" :disabled="spa.saving"
+              class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+              <span x-text="spa.saving ? '保存中...' : '保存 SPA 配置'"></span>
+            </button>
+            <button type="button" @click="generateSpaKeys()" :disabled="spa.generating"
+              class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+              <span x-text="spa.generating ? '生成中...' : '生成新密钥'"></span>
+            </button>
+            <button type="button" @click="clearGeneratedSpaKeys()" x-show="spa.generated.key_b64"
+              class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+              <span>清空密钥显示</span>
+            </button>
+          </div>
+        </div>
+
         <!-- 敲门成功通知（邮件与 Webhook 两个通道可独立开关，也可以同时开） -->
         <div class="bg-gray-50 border rounded-lg p-5 mt-8 space-y-4">
           <div class="flex items-center justify-between flex-wrap gap-2">
@@ -1151,102 +1235,6 @@
             <button type="button" @click="saveKnockNotify()" :disabled="knockNotify.saving"
               class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
               <span x-text="knockNotify.saving ? '保存中...' : '保存通知配置'"></span>
-            </button>
-          </div>
-        </div>
-
-        <!-- SPA 单包授权（fwknop 兼容）：发一个加密 UDP 包即授权，不必按序敲 4 个端口 -->
-        <div class="bg-gray-50 border rounded-lg p-5 mt-8 space-y-4">
-          <div class="flex items-center justify-between">
-            <div>
-              <h2 class="text-base font-semibold">SPA 单包授权（fwknop 兼容）</h2>
-              <p class="text-xs text-gray-500">客户端发一个加密 UDP 包即可授权。校验通过后把来源 IP 加入白名单并限时失效，同时触发敲门成功通知。</p>
-            </div>
-            <button type="button" @click="spa.enabled = !spa.enabled"
-              :class="spa.enabled ? 'bg-black' : 'bg-gray-300'"
-              class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
-              <span :class="spa.enabled ? 'translate-x-5' : 'translate-x-0.5'"
-                class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
-            </button>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label class="block text-sm font-medium mb-1">UDP 监听端口</label>
-              <input type="number" x-model.number="spa.port" min="1" max="65535"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-              <p class="text-xs text-gray-500 mt-1">默认 62201，避开常见扫描端口</p>
-            </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">授权有效时长（秒）</label>
-              <input type="number" x-model.number="spa.allow_ttl" min="60" max="604800"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-              <p class="text-xs text-gray-500 mt-1">白名单元素超时，可填 60 ~ 604800</p>
-            </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">时间漂移窗口（秒）</label>
-              <input type="number" x-model.number="spa.max_skew" min="10" max="600"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-              <p class="text-xs text-gray-500 mt-1">包内时间戳允许的偏差，可填 10 ~ 600</p>
-            </div>
-          </div>
-
-          <div>
-            <label class="block text-sm font-medium mb-1">来源 IP 策略</label>
-            <select x-model="spa.source_ip_mode"
-              class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-              <option value="source_only">仅按真实源 IP（默认，兼容旧开启）</option>
-              <option value="strict_match">严格匹配（包内 IP 必须等于真实源 IP）</option>
-              <option value="packet_ip">按包内签名 IP 放行（允许代开门）</option>
-            </select>
-            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'source_only'">忽略包里写的地址，始终按 UDP 真实来源 IP 放行（兼容旧 use_source_ip=true）。</p>
-            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'strict_match'">拒绝 0.0.0.0 / 空 IP，要求包内签名 IP 与服务端看到的真实源 IP 完全一致，可防主动中间人截包抢跑（客户端需把真实公网 IP 签入包内，如 fwknop -R）。</p>
-            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'packet_ip'">按包内签名 IP 放行，允许代他人开门；拒绝 0.0.0.0 及危险/特殊地址（兼容旧 use_source_ip=false）。</p>
-          </div>
-
-          <div class="bg-white border rounded p-3 space-y-1 text-xs text-gray-600">
-            <div>密钥状态：<span x-text="spa.keys_set ? '已设置（明文不再显示）' : '未设置，请点「生成新密钥」'"></span></div>
-            <div>监听状态：<span x-text="spa.runtime && spa.runtime.bound ? ('运行中，UDP 端口 ' + spa.runtime.port) : '未运行'"></span></div>
-            <div class="text-gray-500 break-all" x-text="spa.client_command"></div>
-          </div>
-
-          <div x-show="spa.generated.key_b64" class="bg-yellow-50 border border-yellow-200 rounded p-3 space-y-2">
-            <p class="text-xs text-yellow-800 font-medium">新密钥已写入 0600 文件。下面只显示这一次，刷新页面后不再显示明文，请立即复制保存。</p>
-            <div>
-              <label class="block text-xs font-medium text-gray-600 mb-1">key_b64</label>
-              <textarea readonly x-model="spa.generated.key_b64" rows="2"
-                autocomplete="off" spellcheck="false" autocapitalize="off"
-                class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
-            </div>
-            <div>
-              <label class="block text-xs font-medium text-gray-600 mb-1">hmac_key_b64</label>
-              <textarea readonly x-model="spa.generated.hmac_key_b64" rows="2"
-                autocomplete="off" spellcheck="false" autocapitalize="off"
-                class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
-            </div>
-            <div>
-              <label class="block text-xs font-medium text-gray-600 mb-1">~/.fwknoprc 片段</label>
-              <textarea readonly x-model="spa.generated.fwknoprc" rows="4"
-                autocomplete="off" spellcheck="false" autocapitalize="off"
-                class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
-            </div>
-          </div>
-
-          <div x-show="spa.error" class="text-xs text-red-600" x-text="spa.error"></div>
-          <div x-show="spa.message" class="text-xs text-green-700" x-text="spa.message"></div>
-
-          <div class="flex items-center gap-3 flex-wrap pt-1">
-            <button type="button" @click="saveSpaConfig()" :disabled="spa.saving"
-              class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
-              <span x-text="spa.saving ? '保存中...' : '保存 SPA 配置'"></span>
-            </button>
-            <button type="button" @click="generateSpaKeys()" :disabled="spa.generating"
-              class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
-              <span x-text="spa.generating ? '生成中...' : '生成新密钥'"></span>
-            </button>
-            <button type="button" @click="clearGeneratedSpaKeys()" x-show="spa.generated.key_b64"
-              class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
-              <span>清空密钥显示</span>
             </button>
           </div>
         </div>
@@ -2436,6 +2424,280 @@
               class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
               <span x-text="repairing ? '修复中...' : '修复 init 脚本'"></span>
             </button>
+          </div>
+        </div>
+
+        <!-- ── 当前连接（已建立的对端地址）────────────────────── -->
+        <div class="bg-gray-50 border rounded-lg p-5 mb-6 mt-6">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="font-semibold">当前连接（已建立的对端地址）</h2>
+            <button type="button" @click="loadDeviceInfo()" :disabled="deviceInfo.loading"
+              class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
+              <span x-text="deviceInfo.loading ? '刷新中…' : '刷新连接'"></span>
+            </button>
+          </div>
+          <div x-show="!deviceInfo.loaded || !deviceInfo.data"
+               class="text-sm text-gray-500">正在获取连接信息…</div>
+          <div x-show="deviceInfo.loaded && deviceInfo.data && !(deviceInfo.data.connections && deviceInfo.data.connections.length)"
+               class="text-sm text-gray-500">当前没有对外的已建立连接</div>
+          <div class="flex flex-wrap gap-1 mt-1"
+               x-show="deviceInfo.loaded && deviceInfo.data && deviceInfo.data.connections && deviceInfo.data.connections.length">
+            <template x-for="(c, idx) in ((deviceInfo.data && deviceInfo.data.connections) || [])" :key="idx">
+              <span class="text-xs bg-white border rounded px-2 py-0.5 font-mono"
+                    x-text="c.ip + ':' + c.port"></span>
+            </template>
+          </div>
+          <div x-show="deviceInfo.error" class="text-xs text-red-600 mt-2" x-text="deviceInfo.error"></div>
+        </div>
+
+        <!-- ── WireGuard VPN 在线设备 ─────────────────────────── -->
+        <div class="bg-gray-50 border rounded-lg p-5 mb-6">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="font-semibold">WireGuard VPN 在线设备</h2>
+            <button type="button" @click="loadWgStatus()" :disabled="wg.loading"
+              class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
+              <span x-text="wg.loading ? '刷新中…' : '刷新'"></span>
+            </button>
+          </div>
+
+          <div x-show="wg.status.loaded && !wg.status.enabled"
+               class="flex items-center justify-between gap-3 flex-wrap">
+            <span class="text-sm text-gray-500">WireGuard VPN 未启用</span>
+            <button type="button" @click="currentNav = 'wg-vpn'; loadWgConfig()"
+              class="px-3 py-1 bg-black text-white rounded text-xs hover:bg-gray-800">前往配置</button>
+          </div>
+
+          <div x-show="wg.status.loaded && wg.status.enabled">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-gray-600 mb-3">
+              <span>接口：<span class="font-mono" x-text="wg.status.interface || 'wg0'"></span></span>
+              <span>监听端口：<span class="font-mono" x-text="wg.status.port || 51820"></span></span>
+              <span>在线：<span x-text="(wg.status.online_count || 0) + ' / ' + (wg.status.peer_count || 0)"></span></span>
+            </div>
+            <div x-show="wg.status.error" class="text-xs text-red-600 mb-2" x-text="wg.status.error"></div>
+            <div x-show="!wg.status.peers || wg.status.peers.length === 0"
+                 class="text-sm text-gray-500">还没有添加设备</div>
+            <div class="overflow-x-auto" x-show="wg.status.peers && wg.status.peers.length">
+              <table class="w-full text-sm">
+                <thead>
+                  <tr class="text-left text-gray-500 border-b">
+                    <th class="py-2 pr-4 font-normal">设备</th>
+                    <th class="py-2 pr-4 font-normal">虚拟 IP</th>
+                    <th class="py-2 pr-4 font-normal">状态</th>
+                    <th class="py-2 pr-4 font-normal">对端 Endpoint</th>
+                    <th class="py-2 pr-4 font-normal">最后握手</th>
+                    <th class="py-2 pr-4 font-normal">上传 / 下载</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template x-for="peer in (wg.status.peers || [])" :key="peer.id">
+                    <tr class="border-b last:border-0">
+                      <td class="py-2 pr-4 font-medium" x-text="peer.name || '未命名'"></td>
+                      <td class="py-2 pr-4 font-mono whitespace-nowrap" x-text="peer.address"></td>
+                      <td class="py-2 pr-4 whitespace-nowrap">
+                        <span class="text-xs px-2 py-0.5 rounded"
+                              :class="peer.online ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'"
+                              x-text="peer.online ? '在线' : '离线'"></span>
+                      </td>
+                      <td class="py-2 pr-4 font-mono text-xs whitespace-nowrap" x-text="peer.endpoint || '-'"></td>
+                      <td class="py-2 pr-4 whitespace-nowrap text-gray-600" x-text="wgAgoText(peer.last_handshake_ago)"></td>
+                      <td class="py-2 pr-4 whitespace-nowrap text-gray-600">
+                        <span x-text="wgBytesText(peer.rx_bytes)"></span> /
+                        <span x-text="wgBytesText(peer.tx_bytes)"></span>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div x-show="!wg.status.loaded" class="text-sm text-gray-500">正在获取 WireGuard 状态…</div>
+        </div>
+      </div>
+
+      <!-- ========== WireGuard VPN ========== -->
+      <div class="nf-page" x-show="currentNav === 'wg-vpn'"
+           x-transition:enter="nfx-enter"
+           x-transition:enter-start="nfx-enter-start"
+           x-transition:enter-end="nfx-enter-end">
+        <div class="flex items-center justify-between mb-6">
+          <h1 class="text-2xl font-bold">WireGuard VPN</h1>
+          <button type="button" @click="loadWgConfig()" :disabled="wg.loading"
+            class="px-3 py-1 border rounded text-xs disabled:opacity-50">
+            <span x-text="wg.loading ? '刷新中…' : '刷新'"></span>
+          </button>
+        </div>
+
+        <!-- 环境提示横幅：缺 wg 工具时配置能存但接口起不来 -->
+        <div x-show="wg.loaded && wg.env && !wg.env.wg_installed"
+             class="rounded border border-amber-300 bg-amber-50 px-4 py-3 mb-4">
+          <div class="text-sm font-medium text-amber-900">当前设备缺少 WireGuard 工具，配置可以保存但接口无法启动</div>
+          <div class="text-xs text-amber-800 mt-1 break-all" x-text="wg.env && wg.env.install_hint"></div>
+        </div>
+
+        <div x-show="wg.error" class="rounded border border-red-300 bg-red-50 px-4 py-3 mb-4 text-sm text-red-800"
+             x-text="wg.error"></div>
+        <div x-show="wg.message" class="rounded border border-green-300 bg-green-50 px-4 py-3 mb-4 text-sm text-green-800"
+             x-text="wg.message"></div>
+
+        <!-- 服务端配置卡片（极简 2 项主填 + 2 个安全联动开关） -->
+        <div class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-5">
+          <div class="flex items-center justify-between">
+            <div>
+              <h2 class="font-semibold">WireGuard 服务端</h2>
+              <p class="text-xs text-gray-500">开启后按下方端口监听 UDP，客户端用二维码或配置文件导入即可连接。</p>
+            </div>
+            <button type="button" @click="wg.enabled = !wg.enabled"
+              :class="wg.enabled ? 'bg-black' : 'bg-gray-300'"
+              class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+              <span :class="wg.enabled ? 'translate-x-5' : 'translate-x-0.5'"
+                class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+            </button>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label class="block text-sm font-medium mb-1">公网地址（域名或 IP）</label>
+              <div class="flex gap-2">
+                <input type="text" x-model="wg.endpoint" placeholder="vpn.example.com"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black" />
+                <button type="button" x-show="wg.suggested_endpoint && !wg.endpoint"
+                  @click="applySuggestedWgEndpoint()"
+                  class="px-3 py-2 border rounded text-xs whitespace-nowrap hover:bg-gray-100">填入 DDNS 域名</button>
+              </div>
+              <p class="text-xs text-gray-500 mt-1">客户端连接时使用的地址；端口跟着下方的 UDP 端口。</p>
+            </div>
+            <div>
+              <label class="block text-sm font-medium mb-1">UDP 端口</label>
+              <input type="number" x-model.number="wg.port" min="1" max="65535"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black" />
+              <p class="text-xs text-gray-500 mt-1">默认 51820，不能与面板、敲门、SPA 等端口冲突。</p>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label class="block text-sm font-medium mb-1">入站放行方式</label>
+              <select x-model="wg.access_mode"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                <option value="direct">direct（直接放行 UDP 端口，WireGuard 天生隐身）</option>
+                <option value="knock_required">knock_required（双重隐身：必须先 SPA 或敲门后放行）</option>
+              </select>
+            </div>
+            <div class="flex items-center justify-between gap-3 pt-6">
+              <div>
+                <div class="text-sm font-medium">允许 WireGuard 网段直连 5443 管理面板</div>
+                <p class="text-xs text-gray-500">关闭后需敲门或白名单才能访问面板</p>
+              </div>
+              <button type="button" @click="wg.allow_panel = !wg.allow_panel"
+                :class="wg.allow_panel ? 'bg-black' : 'bg-gray-300'"
+                class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+                <span :class="wg.allow_panel ? 'translate-x-5' : 'translate-x-0.5'"
+                  class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+              </button>
+            </div>
+          </div>
+
+          <details class="bg-white border rounded p-3">
+            <summary class="cursor-pointer text-sm text-gray-600 hover:text-black">高级选项</summary>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+              <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">虚拟网段（服务端地址）</label>
+                <input type="text" x-model="wg.address" placeholder="10.66.0.1/24"
+                  class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">接口名</label>
+                <input type="text" x-model="wg.interface" placeholder="wg0"
+                  class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">MTU</label>
+                <input type="number" x-model.number="wg.mtu" min="1280" max="1500"
+                  class="w-full border rounded px-2 py-1.5 text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">可选 DNS</label>
+                <input type="text" x-model="wg.dns" placeholder="例如 192.168.1.1 或 1.1.1.1"
+                  class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+              </div>
+            </div>
+          </details>
+
+          <div class="flex items-center gap-3 flex-wrap">
+            <button type="button" @click="saveWgConfig()" :disabled="wg.saving"
+              class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+              <span x-text="wg.saving ? '保存中...' : '保存 WireGuard 配置'"></span>
+            </button>
+            <span class="text-xs text-gray-500">修改端口或放行模式后，请到防火墙规则页点击应用规则使其生效。</span>
+          </div>
+        </div>
+
+        <!-- 客户端设备管理卡片 -->
+        <div class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-4">
+          <div>
+            <h2 class="font-semibold">客户端设备</h2>
+            <p class="text-xs text-gray-500">添加设备后立即生成密钥、虚拟 IP 与二维码；私钥不会在列表里回显。</p>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+            <div>
+              <label class="block text-sm font-medium mb-1">设备备注名</label>
+              <input type="text" x-model="wg.newPeer.name" placeholder="例如 我的手机"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black" />
+            </div>
+            <div>
+              <label class="block text-sm font-medium mb-1">访问模式</label>
+              <select x-model="wg.newPeer.allowed_mode"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                <option value="lan">lan（仅访问内网·分流推荐）</option>
+                <option value="all">all（全局流量回家）</option>
+              </select>
+            </div>
+            <div>
+              <button type="button" @click="addWgPeer()" :disabled="wg.adding"
+                class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors whitespace-nowrap">
+                <span x-text="wg.adding ? '添加中...' : '添加设备'"></span>
+              </button>
+            </div>
+          </div>
+
+          <div x-show="!wg.peers || wg.peers.length === 0" class="text-sm text-gray-500">还没有客户端设备</div>
+          <div class="overflow-x-auto" x-show="wg.peers && wg.peers.length">
+            <table class="w-full text-sm">
+              <thead>
+                <tr class="text-left text-gray-500 border-b">
+                  <th class="py-2 pr-4 font-normal">设备名</th>
+                  <th class="py-2 pr-4 font-normal">虚拟 IP</th>
+                  <th class="py-2 pr-4 font-normal">模式</th>
+                  <th class="py-2 pr-4 font-normal">状态</th>
+                  <th class="py-2 font-normal text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template x-for="peer in wg.peers" :key="peer.id">
+                  <tr class="border-b last:border-0">
+                    <td class="py-2 pr-4 font-medium" x-text="peer.name"></td>
+                    <td class="py-2 pr-4 font-mono whitespace-nowrap" x-text="peer.address"></td>
+                    <td class="py-2 pr-4 whitespace-nowrap">
+                      <span class="text-xs px-2 py-0.5 rounded bg-blue-100 text-blue-700"
+                        x-text="peer.allowed_mode === 'all' ? '全局流量' : '仅内网'"></span>
+                    </td>
+                    <td class="py-2 pr-4 whitespace-nowrap text-xs"
+                      x-text="peer.enabled ? '已启用' : '已禁用'"></td>
+                    <td class="py-2 whitespace-nowrap text-right space-x-2">
+                      <button type="button" @click="toggleWgPeer(peer)"
+                        class="px-2 py-1 border rounded text-xs hover:bg-white">
+                        <span x-text="peer.enabled ? '禁用' : '启用'"></span>
+                      </button>
+                      <button type="button" @click="openWgPeerQr(peer)"
+                        class="px-2 py-1 border rounded text-xs hover:bg-white">配置 / 二维码</button>
+                      <button type="button" @click="deleteWgPeer(peer)"
+                        class="px-2 py-1 border border-red-300 text-red-600 rounded text-xs hover:bg-red-50">删除</button>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>
@@ -3991,6 +4253,44 @@
       <div class="p-4 border-t text-xs text-gray-500">
         这是该条反代服务在网关 nginx 配置里生成的全部片段。部署失败时
         <span class="nf-mono">nginx -t</span> 只报行号，这里能直接看到完整上下文。
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================= WireGuard 配置 / 二维码弹窗 ======================= -->
+  <div x-show="wg.qrModal.show" x-cloak
+    class="nf-modal-mask fixed inset-0 z-[200] flex items-center justify-center px-4">
+    <div class="bg-white rounded-xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col">
+      <div class="p-5 border-b flex items-center justify-between">
+        <h2 class="text-lg font-bold">
+          WireGuard 配置
+          <span class="text-sm font-normal text-gray-500" x-text="wg.qrModal.peer_name"></span>
+        </h2>
+        <button type="button" @click="closeWgQrModal()" class="text-gray-400 hover:text-gray-600">✕</button>
+      </div>
+      <div class="p-5 overflow-y-auto flex-1 space-y-4">
+        <div x-show="wg.qrModal.loading" class="text-center py-8 text-gray-400">正在生成配置与二维码…</div>
+        <div x-show="wg.qrModal.error" class="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700"
+          x-text="wg.qrModal.error"></div>
+        <div x-show="!wg.qrModal.loading && wg.qrModal.qr_data_uri" class="flex flex-col items-center gap-2">
+          <img :src="wg.qrModal.qr_data_uri" alt="WireGuard 二维码"
+            class="w-64 h-64 border rounded bg-white p-2 object-contain" />
+          <p class="text-xs text-gray-500">用 WireGuard 客户端扫描二维码即可导入（纯离线生成，不加载外部资源）。</p>
+        </div>
+        <div x-show="!wg.qrModal.loading && wg.qrModal.client_conf">
+          <label class="block text-xs font-medium text-gray-600 mb-1">客户端配置（.conf）</label>
+          <textarea readonly x-model="wg.qrModal.client_conf" rows="12"
+            autocomplete="off" spellcheck="false" autocapitalize="off"
+            class="w-full border rounded px-2 py-1 text-xs font-mono bg-white"></textarea>
+        </div>
+      </div>
+      <div class="p-4 border-t flex justify-end gap-3">
+        <button type="button" @click="copyWgClientConf()" :disabled="!wg.qrModal.client_conf"
+          class="px-4 py-2 border rounded text-sm hover:bg-gray-50 disabled:opacity-50">复制配置</button>
+        <button type="button" @click="downloadWgClientConf()" :disabled="!wg.qrModal.client_conf"
+          class="px-4 py-2 border rounded text-sm hover:bg-gray-50 disabled:opacity-50">下载 .conf</button>
+        <button type="button" @click="closeWgQrModal()"
+          class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800">关闭</button>
       </div>
     </div>
   </div>

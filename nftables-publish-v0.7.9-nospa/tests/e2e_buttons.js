@@ -91,7 +91,14 @@ const ONLY_PAGE = (process.argv.find(a => a.startsWith('--page=')) || '').split(
 //   真人看得到的群里 ⇒ 真机 e2e 一键点下去会污染真实群。
 //   ⇒ 归破坏性档，默认档必须跳过，要显式 --destructive。
 //   中文标签「发送测试 Webhook」不含任何破坏性关键词 ⇒ 只能靠英文动作名兜。
-const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist|saveDnsUpstream|addCustomLocalDomain|deleteCustomLocalDomain|saveDhcpDns|saveKnockNotify|testKnockWebhook|testDdnsWebhook|saveSpaConfig|generateSpaKeys|clearGeneratedSpaKeys|保存 SPA 配置|生成新密钥|清空密钥显示)/i;
+// 2026-12-15 新增（WireGuard VPN）：
+//   saveWgConfig()   标签「保存 WireGuard 配置」 -> 写配置并尝试热更新 wg0 接口
+//   addWgPeer()      标签「添加设备」           -> 生成密钥/PSK 并写入配置与密钥文件
+//   toggleWgPeer()   标签「禁用」/「启用」      -> 改设备 enabled 并热更新 wg0
+//   deleteWgPeer()   标签「删除」               -> 删除设备并清掉其密钥，热更新 wg0
+// 四个都归破坏性档，默认档必须跳过，要显式 --destructive。
+// toggleWgPeer 的标签不含破坏性关键词，判据靠英文动作名。
+const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist|saveDnsUpstream|addCustomLocalDomain|deleteCustomLocalDomain|saveDhcpDns|saveKnockNotify|testKnockWebhook|testDdnsWebhook|saveSpaConfig|generateSpaKeys|clearGeneratedSpaKeys|保存 SPA 配置|生成新密钥|清空密钥显示|saveWgConfig|addWgPeer|toggleWgPeer|deleteWgPeer|保存 WireGuard 配置|添加设备)/i;
 
 // 基础设施级操作：会改网络/系统自身状态。
 //
@@ -128,6 +135,7 @@ const SESSION_PAT = /doLogout|退出登录/;
 
 const NAV_ITEMS = [
   ['network', '网络接口'], ['knock', '端口敲门'], ['ports', '端口转发'],
+  ['wg-vpn', 'WireGuard VPN'],
   ['trust', '信任IP'], ['logs', '日志开关'], ['syslog', '系统日志'],
   ['foreign', '国外IP拦截'], ['dns-lan', 'DNS 设置'], ['ddns', 'DDNS'],
   ['firewall', '防火墙规则'], ['firewall-status', '防火墙状态'],
@@ -245,6 +253,11 @@ async function dismissModals(page) {
       if (st[k]) { st[k].show = false; st[k].loading = false; st[k].error = ''; }
     }
     if (st.diffModal) st.diffModal.loading = false;
+    if (st.wg && st.wg.qrModal) {
+      st.wg.qrModal.show = false;
+      st.wg.qrModal.loading = false;
+      st.wg.qrModal.error = '';
+    }
   });
   await page.keyboard.press('Escape').catch(() => {});
   await sleep(120);

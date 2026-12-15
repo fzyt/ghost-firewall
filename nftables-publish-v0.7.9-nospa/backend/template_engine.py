@@ -4,6 +4,8 @@
 import re
 import os
 
+import wg_vpn
+
 TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), 'templates', 'nftables.conf')
 # 云服务器模板（单网卡 Linux 云主机）。平台判定见 backend/platform_mode.py。
 TEMPLATE_PATH_SERVER = os.path.join(os.path.dirname(__file__), 'templates', 'nftables-server.conf')
@@ -189,6 +191,141 @@ def _inject_spa_rule(template, spa_enabled, spa_port):
     return '\n'.join(lines)
 
 
+def _find_jump_in_span(lines, span, jump_name):
+    """在指定链区间里找未注释的精确 jump 行。"""
+    jump_re = re.compile(r'jump\s+' + re.escape(jump_name) + r'\s*$')
+    for i in range(span[0] + 1, span[1]):
+        line = lines[i]
+        if line.lstrip().startswith('#'):
+            continue
+        if jump_re.search(line):
+            return i
+    return None
+
+
+def _find_line_containing(lines, span, needle):
+    for i in range(span[0] + 1, span[1]):
+        line = lines[i]
+        if line.lstrip().startswith('#'):
+            continue
+        if needle in line:
+            return i
+    return None
+
+
+def _inject_wg_rules(template, variables):
+    """WireGuard 开启时按平台注入放行/转发/NAT 规则。
+
+    WG 关闭或参数非法时**原样返回** —— 渲染结果必须与改动前逐字节一致。
+    不动两份模板原文，只在渲染结果上做精准插入。
+    """
+    if str(variables.get('WG_ENABLED') or '').strip().lower() != 'true':
+        return template
+    iface = str(variables.get('WG_IFACE') or '').strip()
+    port_s = str(variables.get('WG_PORT') or '').strip()
+    subnet = str(variables.get('WG_SUBNET') or '').strip()
+    mode = str(variables.get('WG_ACCESS_MODE') or 'direct').strip().lower()
+    if not re.fullmatch(r'wg[0-9]{1,2}', iface):
+        print('[WARN] WG_IFACE 非法，WireGuard 规则未注入', flush=True)
+        return template
+    try:
+        port = int(port_s)
+    except (TypeError, ValueError):
+        port = 0
+    if port < 1 or port > 65535:
+        print('[WARN] WG_PORT 非法，WireGuard 规则未注入', flush=True)
+        return template
+    if mode not in ('direct', 'knock_required'):
+        print('[WARN] WG_ACCESS_MODE 非法，WireGuard 规则未注入', flush=True)
+        return template
+    import ipaddress
+    try:
+        wg_net = ipaddress.ip_network(subnet, strict=False)
+    except ValueError:
+        wg_net = None
+    if wg_net is None or wg_net.version != 4 \
+            or wg_net.is_loopback or wg_net.is_link_local \
+            or not wg_net.is_private:
+        print('[WARN] WG_SUBNET 非法，WireGuard 规则未注入', flush=True)
+        return template
+
+    lines = template.split('\n')
+    insertions = []  # (行号, [新行...])，应用时从后往前插
+
+    if re.search(r'^table inet fw4 \{$', template, re.M):
+        # 1) input_wan 直放行（仅 direct 模式）
+        span_wan = _find_chain_span(lines, 'input_wan')
+        if span_wan is not None and mode == 'direct':
+            j4 = _find_jump_in_span(lines, span_wan, 'knock_wan_v4')
+            if j4 is not None:
+                insertions.append((j4, [
+                    '        meta nfproto ipv4 udp dport %d accept comment "wg-vpn-v4"' % port,
+                    '        meta nfproto ipv6 udp dport %d accept comment "wg-vpn-v6"' % port,
+                ]))
+        # 2) input 链放行 wg 接口
+        span_in = _find_chain_span(lines, 'input')
+        if span_in is not None:
+            lan_jump = _find_line_containing(lines, span_in,
+                                             'jump input_lan')
+            if lan_jump is not None:
+                insertions.append((lan_jump, [
+                    '        iifname "%s" accept comment "wg-vpn-input"' % iface,
+                ]))
+        # 3) forward 链放行 wg 接口进出
+        span_fwd = _find_chain_span(lines, 'forward')
+        if span_fwd is not None:
+            hook = _find_line_containing(lines, span_fwd,
+                                         'type filter hook forward')
+            if hook is not None:
+                insertions.append((hook + 1, [
+                    '        iifname "%s" accept comment "wg-vpn-fwd-in"' % iface,
+                    '        oifname "%s" ct state established,related accept comment "wg-vpn-fwd-out"' % iface,
+                ]))
+        # 4) table ip nat postrouting 对 WG 网段做 masquerade
+        try:
+            nat_idx = lines.index('table ip nat {')
+        except ValueError:
+            nat_idx = None
+        if nat_idx is not None:
+            span_post = _find_chain_span(lines[nat_idx:], 'postrouting')
+            if span_post is not None:
+                span_post = (span_post[0] + nat_idx, span_post[1] + nat_idx)
+                hook = _find_line_containing(
+                    lines, span_post, 'type nat hook postrouting')
+                if hook is not None:
+                    insertions.append((hook + 1, [
+                        '        ip saddr %s oifname $WAN_IF masquerade comment "wg-vpn-nat"'
+                        % wg_net,
+                    ]))
+    elif re.search(r'^table inet ghost_fw \{$', template, re.M):
+        span_in = _find_chain_span(lines, 'input')
+        if span_in is not None:
+            j4 = _find_jump_in_span(lines, span_in, 'knock_v4')
+            if j4 is not None:
+                new_lines = []
+                if mode == 'direct':
+                    new_lines.append(
+                        '        udp dport %d accept comment "wg-vpn"' % port)
+                new_lines.append(
+                    '        iifname "%s" accept comment "wg-vpn-input"' % iface)
+                insertions.append((j4, new_lines))
+    else:
+        print('[WARN] 模板里认不出受控表名，WireGuard 规则未注入', flush=True)
+        return template
+
+    if not insertions:
+        print('[WARN] 未找到 WireGuard 规则注入锚点，规则未注入', flush=True)
+        return template
+    # 同一行号按原顺序写入；整体按行号倒序插入避免偏移。
+    for idx in sorted({i for i, _ in insertions}, reverse=True):
+        block = []
+        for pos, new_lines in insertions:
+            if pos == idx:
+                block.extend(new_lines)
+        lines[idx:idx] = block
+    return '\n'.join(lines)
+
+
 def split_list_elem(raw):
     """把名单元素的中间形态拆成 (ip, timeout_clause)。
 
@@ -302,6 +439,9 @@ def generate_rules(variables, log_switches, list_elements=None):
     # 不会被敲门协议改写（那条正则只认 $KNOCK 开头的端口）。
     template = _inject_spa_rule(template, variables.get('SPA_ENABLED'),
                                 variables.get('SPA_PORT'))
+
+    # WireGuard：按平台注入放行/转发/NAT 规则（关闭时原样返回）。
+    template = _inject_wg_rules(template, variables)
 
     # 敲门协议：tcp 时把敲门规则从 UDP 换成 TCP（只匹配纯 SYN）。
     # udp（缺省）时这里是空操作 ⇒ 渲染结果与改动前逐字节一致。

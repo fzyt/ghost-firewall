@@ -256,6 +256,23 @@ EXPECT = {
     'saveSpaConfig':     ('des', '保存 SPA 配置'),
     'generateSpaKeys':   ('des', '生成新密钥'),
     'clearGeneratedSpaKeys': ('des', '清空密钥显示'),
+    # WireGuard VPN（2026-12-15 新增）。
+    # saveWgConfig 会写配置并尝试热更新 wg0 接口；
+    # addWgPeer / toggleWgPeer / deleteWgPeer 会生成、启用/禁用或删除设备密钥并热更新接口
+    # ⇒ 四个都是破坏性档，默认档必须跳过，要显式 --destructive。
+    # toggleWgPeer 的标签是「启用/禁用」，不含破坏性关键词，判据靠英文动作名。
+    'saveWgConfig':       ('des', '保存 WireGuard 配置'),
+    'addWgPeer':          ('des', '添加设备'),
+    'toggleWgPeer':       ('des', '禁用'),
+    'deleteWgPeer':       ('des', '删除'),
+    # 只读加载、弹窗、复制、下载与表单预填 ⇒ 普通档
+    'loadWgConfig':       ('normal', '加载'),
+    'loadWgStatus':       ('normal', '刷新'),
+    'openWgPeerQr':       ('normal', '配置 / 二维码'),
+    'closeWgQrModal':     ('normal', '关闭'),
+    'copyWgClientConf':   ('normal', '复制配置'),
+    'downloadWgClientConf': ('normal', '下载 .conf'),
+    'applySuggestedWgEndpoint': ('normal', '填入 DDNS 域名'),
     # 只读与开窗 ⇒ 普通档
     'loadPublicIp':       ('normal', '查询'),
     'openDhcpHostForm':   ('normal', '新增静态绑定'),

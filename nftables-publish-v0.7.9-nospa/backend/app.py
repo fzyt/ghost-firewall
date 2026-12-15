@@ -9,6 +9,8 @@ import dns_config
 import knock_notify
 import platform_mode
 import spa_fwknop
+import wg_vpn
+import qr_svg
 
 # ======================= 认证配置 =======================
 AUTH_PASSWORD_FILE = os.environ.get(
@@ -734,6 +736,21 @@ def _panel_allowed_networks():
         _loopback = ipaddress.ip_network('127.0.0.1/32')
         if _loopback not in nets:
             nets.append(_loopback)
+    # WireGuard 面板联动：开启且允许面板时，把 WG 网段并入允许来源。
+    # 降级态（fail-closed）绝不追加，避免把拒绝所有来源放宽。
+    if not degraded and isinstance(_cfg, dict):
+        _wg_raw = _cfg.get('wg_vpn')
+        if isinstance(_wg_raw, dict) and _wg_raw.get('enabled') is True \
+                and _wg_raw.get('allow_panel') is True:
+            _wg_sub = wg_vpn.wg_subnet(_wg_raw)
+            if _wg_sub:
+                try:
+                    _wg_net = ipaddress.ip_network(_wg_sub, strict=False)
+                except ValueError:
+                    _wg_net = None
+                if _wg_net is not None and _wg_net.version == 4 \
+                        and _wg_net not in nets:
+                    nets.append(_wg_net)
     if stamp is None:
         # 配置不存在 ⇒ 不写缓存（见上面 stamp is not None 的说明）
         _NETS_CACHE.update(path=None, mtime=None, nets=None)
@@ -1030,6 +1047,8 @@ DEFAULT_CONFIG = {
     "knock_notify": dict(knock_notify.DEFAULT_NOTIFY_CONFIG),
     # SPA 单包授权（fwknop 兼容）。密钥单独存 0600 文件，这里只放开关与参数。
     "spa": dict(spa_fwknop.DEFAULT_SPA_CONFIG),
+    # WireGuard VPN。密钥/PSK 单独存 0600 文件，这里只放开关与参数。
+    "wg_vpn": dict(wg_vpn.DEFAULT_WG_CONFIG, peers=[]),
     # ── v0.8.0 新增：部署模式 + 认证网关 ──────────────────────────
     # 部署模式。openwrt = 路由器本机（fw4 被接管，默认）。
     # linux_gateway = 普通 Linux 主机，前面有主路由做端口映射。
@@ -2255,6 +2274,13 @@ def validate_config(cfg):
         except spa_fwknop.SpaError as e:
             errs.append(f"spa 配置非法: {e}")
 
+    # WireGuard VPN 配置校验（端口冲突、接口名注入、地址/名称等）
+    if isinstance(cfg.get('wg_vpn'), dict):
+        try:
+            wg_vpn.validate_wg_config(cfg['wg_vpn'], cfg)
+        except wg_vpn.WgError as e:
+            errs.append(f"wg_vpn 配置非法: {e}")
+
     if cfg.get('gateway_enabled'):
         gw_port = cfg.get('gateway_port', 8443)
         api_port = cfg.get('auth_api_port', 8444)
@@ -2889,6 +2915,13 @@ def config_to_variables(config):
         if _ssh_port:
             all_tcp.add(_ssh_port)
 
+    # WireGuard：knock_required 模式下 WG 端口并入 @udp_services，
+    # 只有先经过 SPA 或端口敲门放行的来源 IP 才能连上 WG 端口。
+    wg_vars = wg_vpn.get_render_variables(config)
+    _wg_knock_port = wg_vpn.wg_udp_knock_port(config)
+    if _wg_knock_port:
+        all_udp.add(_wg_knock_port)
+
     # 生成端口集合定义（直接带 elements；集合里是 int，join 前统一转 str）
     tcp_elems = ", ".join(str(p) for p in sorted(all_tcp)) if all_tcp else ""
     udp_elems = ", ".join(str(p) for p in sorted(all_udp)) if all_udp else ""
@@ -2926,6 +2959,12 @@ def config_to_variables(config):
         # 端口非法时给空串 ⇒ 渲染层不注入（fail-closed，不生成坏规则）。
         "SPA_ENABLED": ("true" if spa_conf.get("enabled") else "false"),
         "SPA_PORT": spa_fwknop.spa_port_str(spa_conf.get("port")),
+        # WireGuard VPN：渲染层据此注入放行/转发/NAT 规则。
+        "WG_ENABLED": wg_vars["WG_ENABLED"],
+        "WG_IFACE": wg_vars["WG_IFACE"],
+        "WG_PORT": wg_vars["WG_PORT"],
+        "WG_SUBNET": wg_vars["WG_SUBNET"],
+        "WG_ACCESS_MODE": wg_vars["WG_ACCESS_MODE"],
         "PORT_SETS_BLOCK": port_sets_block,
         "TRUSTED_IP4": _safe_ip(config.get("trusted_ip4", ""), 4, "192.168.4.229", strict=True),
         "TRUSTED_IP6": _safe_ip(config.get("trusted_ip6", ""), 6, "fd93:86bb:a142:0:e9d:92ff:fe87:fd28", strict=True),
@@ -16754,6 +16793,518 @@ def api_spa_generate_keys():
         'fwknoprc': spa_fwknop.build_fwknoprc(conf, keys),
         'client_command': spa_fwknop.build_client_command(conf),
         'message': '密钥已生成并保存到 0600 文件。请立即复制保存 —— 刷新页面后不再显示明文。',
+    }})
+
+
+# ── WireGuard VPN 接口（实现在 backend/wg_vpn.py）──────────────────────
+
+
+def _wg_suggested_endpoint(cfg, port=51820):
+    """推荐公网 Endpoint：优先阿里云 DDNS 域名，其次通用 DDNS 域名。"""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 51820
+    if port < 1 or port > 65535:
+        port = 51820
+
+    def _with_port(host):
+        host = str(host or '').strip()
+        if not host:
+            return ''
+        try:
+            wg_vpn._validate_endpoint(host)
+        except wg_vpn.WgError:
+            return ''
+        return '%s:%d' % (host, port)
+
+    # 1) 阿里云 DDNS 配置里的域名 + 第一条记录 RR
+    try:
+        ali = _load_aliyun_ddns_config() or {}
+        domain = str(ali.get('domain') or '').strip()
+        if domain:
+            rr = ''
+            for rec in ali.get('records') or []:
+                if not isinstance(rec, dict):
+                    continue
+                r = str(rec.get('rr') or rec.get('RR') or '').strip()
+                if r and r != '@':
+                    rr = r
+                    break
+            host = ('%s.%s' % (rr, domain)) if rr else domain
+            val = _with_port(host)
+            if val:
+                return val
+    except Exception:
+        pass
+
+    # 2) 通用 ddns-scripts 服务（启用项优先）
+    try:
+        services = _parse_ddns_config() or []
+        services = sorted(
+            [s for s in services if isinstance(s, dict)],
+            key=lambda s: not bool(s.get('enabled')))
+        for svc in services:
+            main = str(svc.get('main_domain') or '').strip()
+            sub = str(svc.get('sub_domain') or '').strip()
+            host = ''
+            if main:
+                host = main if (not sub or sub == '@') else ('%s.%s' % (sub, main))
+            if not host:
+                host = str(svc.get('domain') or '').strip()
+            val = _with_port(host)
+            if val:
+                return val
+    except Exception:
+        pass
+    return ''
+
+
+@app.route('/api/wg/config', methods=['GET'])
+def api_wg_config_get():
+    """读取 WireGuard 配置（脱敏）+ 环境/运行状态 + 推荐的 Endpoint。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    try:
+        cfg = load_config()
+        data = wg_vpn.get_wg_view(cfg)
+        data['suggested_endpoint'] = _wg_suggested_endpoint(
+            cfg, data.get('port', 51820))
+    except Exception as e:
+        print(f'[ERROR] 读取 WireGuard 配置失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_READ_FAILED',
+                        'message': '读取 WireGuard 配置失败，详情请查看面板日志'}), 500
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/wg/config', methods=['POST'])
+def api_wg_config_save():
+    """保存 WireGuard 服务端配置；启用时按需生成密钥并尝试应用接口。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'success': False, 'code': 'BAD_REQUEST',
+                        'message': '请求体必须是 JSON 对象'}), 400
+    try:
+        cfg = load_config()
+        clean = wg_vpn.validate_wg_config(body, cfg)
+    except wg_vpn.WgError as e:
+        return jsonify({'success': False, 'code': 'WG_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 保存 WireGuard 配置失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_SAVE_FAILED',
+                        'message': '保存 WireGuard 配置失败，详情请查看面板日志'}), 500
+
+    def _mutate(cur):
+        old_wg = cur.get('wg_vpn') if isinstance(cur.get('wg_vpn'), dict) else {}
+        old_peers = old_wg.get('peers') if isinstance(old_wg.get('peers'), list) else []
+        new_wg = dict(clean)
+        new_wg['peers'] = old_peers
+        cur['wg_vpn'] = new_wg
+        return cur
+
+    try:
+        update_config(_mutate)
+    except Exception as e:
+        print(f'[ERROR] 写 WireGuard 配置落盘失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_SAVE_FAILED',
+                        'message': '保存 WireGuard 配置失败，详情请查看面板日志'}), 500
+
+    applied = False
+    warning = ''
+    try:
+        cfg_now = load_config()
+        env = wg_vpn.detect_wg_env(cfg_now)
+        secrets = wg_vpn.load_wg_secrets()
+        if clean.get('enabled'):
+            if not secrets.get('server_private_key'):
+                try:
+                    kp = wg_vpn.generate_keypair()
+                    secrets['server_private_key'] = kp['private_key']
+                    secrets['server_public_key'] = kp['public_key']
+                    wg_vpn.save_wg_secrets(secrets)
+                except wg_vpn.WgError as e:
+                    warning = '配置已保存，但生成服务端密钥失败：%s' % e
+            if not warning:
+                if env.get('ready'):
+                    try:
+                        wg_vpn.apply_interface(clean, secrets)
+                        applied = True
+                    except wg_vpn.WgError as e:
+                        warning = '配置已保存，但应用 WireGuard 接口失败：%s' % e
+                else:
+                    warning = ('配置已保存，但当前环境缺少 WireGuard 工具，'
+                               '接口未启动。安装提示：%s'
+                               % env.get('install_hint', ''))
+        else:
+            if env.get('ready'):
+                try:
+                    wg_vpn.apply_interface(clean, secrets)
+                    applied = True
+                except wg_vpn.WgError as e:
+                    warning = '配置已保存，但停止 WireGuard 接口失败：%s' % e
+    except Exception as e:
+        print(f'[ERROR] 同步 WireGuard 接口失败: {type(e).__name__}: {e}',
+              flush=True)
+        warning = '配置已保存，但同步 WireGuard 运行状态失败，详情请查看面板日志'
+
+    try:
+        cfg_now = load_config()
+        data = wg_vpn.get_wg_view(cfg_now)
+        data['suggested_endpoint'] = _wg_suggested_endpoint(
+            cfg_now, data.get('port', 51820))
+    except Exception:
+        data = wg_vpn.get_wg_view({'wg_vpn': clean})
+        data['suggested_endpoint'] = ''
+    data['applied'] = applied
+    data['warning'] = warning
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/wg/status', methods=['GET'])
+def api_wg_status():
+    """轻量返回 WireGuard 运行状态与在线设备列表。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    try:
+        cfg = load_config()
+        wg_cfg = wg_vpn.merge_wg_config(cfg)
+        runtime = wg_vpn.get_runtime_status(wg_cfg)
+        runtime['enabled'] = bool(wg_cfg.get('enabled'))
+        runtime['interface'] = wg_cfg.get('interface')
+        runtime['peer_count'] = len(wg_cfg.get('peers') or [])
+    except Exception as e:
+        print(f'[ERROR] 读取 WireGuard 状态失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_STATUS_FAILED',
+                        'message': '读取 WireGuard 状态失败，详情请查看面板日志'}), 500
+    return jsonify({'success': True, 'data': runtime})
+
+
+@app.route('/api/wg/peers', methods=['POST'])
+def api_wg_peer_create():
+    """新增客户端设备：生成密钥/PSK、分配 IP、保存并返回配置与二维码。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'success': False, 'code': 'BAD_REQUEST',
+                        'message': '请求体必须是 JSON 对象'}), 400
+    try:
+        payload = wg_vpn.validate_peer_payload(body)
+    except wg_vpn.WgError as e:
+        return jsonify({'success': False, 'code': 'WG_INVALID',
+                        'message': str(e)}), 400
+    try:
+        cfg = load_config()
+        wg_cfg = wg_vpn.merge_wg_config(cfg)
+        try:
+            clean_wg = wg_vpn.validate_wg_config(wg_cfg, cfg)
+        except wg_vpn.WgError:
+            clean_wg = wg_cfg
+        existing = clean_wg.get('peers') or []
+        address = wg_vpn.allocate_peer_ip(clean_wg.get('address'), existing)
+        kp = wg_vpn.generate_keypair()
+        psk = wg_vpn.generate_psk()
+    except wg_vpn.WgError as e:
+        return jsonify({'success': False, 'code': 'WG_PEER_CREATE_FAILED',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 创建 WireGuard 设备失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_PEER_CREATE_FAILED',
+                        'message': '创建 WireGuard 设备失败，详情请查看面板日志'}), 500
+
+    peer_id = uuid.uuid4().hex[:12]
+    peer = {
+        'id': peer_id,
+        'name': payload['name'],
+        'address': address,
+        'public_key': kp['public_key'],
+        'allowed_mode': payload['allowed_mode'],
+        'enabled': True,
+        'created_at': int(time.time()),
+    }
+    try:
+        secrets = wg_vpn.load_wg_secrets()
+        secrets.setdefault('peers', {})[peer_id] = {
+            'private_key': kp['private_key'],
+            'preshared_key': psk,
+        }
+        wg_vpn.save_wg_secrets(secrets)
+    except Exception as e:
+        print(f'[ERROR] 保存 WireGuard 设备密钥失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_PEER_CREATE_FAILED',
+                        'message': '保存 WireGuard 设备密钥失败，详情请查看面板日志'}), 500
+
+    def _mutate(cur):
+        old_wg = cur.get('wg_vpn') if isinstance(cur.get('wg_vpn'), dict) else {}
+        base = wg_vpn.merge_wg_config(cur)
+        peers = [dict(p) for p in base.get('peers') or []]
+        peers.append(peer)
+        new_wg = dict(old_wg)
+        new_wg.update({k: v for k, v in base.items() if k != 'peers'})
+        new_wg['peers'] = peers
+        cur['wg_vpn'] = new_wg
+        return cur
+
+    try:
+        update_config(_mutate)
+    except Exception as e:
+        print(f'[ERROR] 写入 WireGuard 设备配置失败: {type(e).__name__}: {e}',
+              flush=True)
+        try:
+            secrets.get('peers', {}).pop(peer_id, None)
+            wg_vpn.save_wg_secrets(secrets)
+        except Exception:
+            pass
+        return jsonify({'success': False, 'code': 'WG_PEER_CREATE_FAILED',
+                        'message': '保存 WireGuard 设备失败，详情请查看面板日志'}), 500
+
+    applied = False
+    warning = ''
+    try:
+        cfg_now = load_config()
+        wg_now = wg_vpn.merge_wg_config(cfg_now)
+        if wg_now.get('enabled'):
+            env = wg_vpn.detect_wg_env(cfg_now)
+            if env.get('ready'):
+                try:
+                    wg_vpn.apply_interface(wg_now, secrets)
+                    applied = True
+                except wg_vpn.WgError as e:
+                    warning = '设备已保存，但热更新 WireGuard 接口失败：%s' % e
+            else:
+                warning = ('设备已保存，但当前环境缺少 WireGuard 工具，'
+                           '接口未更新。安装提示：%s' % env.get('install_hint', ''))
+        qr_svg_text = ''
+        qr_data_uri = ''
+        client_conf = ''
+        try:
+            lan_cidr = cfg_now.get('lan_subnet4') or '192.168.1.0/24'
+            client_conf = wg_vpn.build_client_conf(
+                wg_now, peer, secrets, lan_cidr=lan_cidr)
+            qr_svg_text = qr_svg.make_qr_svg(client_conf)
+            qr_data_uri = qr_svg.make_qr_data_uri(client_conf)
+        except wg_vpn.WgError as e:
+            if not warning:
+                warning = '设备已保存，但客户端配置尚未生成：%s' % e
+    except Exception as e:
+        print(f'[ERROR] 同步 WireGuard 设备状态失败: {type(e).__name__}: {e}',
+              flush=True)
+        if not warning:
+            warning = '设备已保存，但同步接口状态失败，详情请查看面板日志'
+        qr_svg_text = ''
+        qr_data_uri = ''
+        client_conf = ''
+    return jsonify({'success': True, 'data': {
+        'peer': wg_vpn.sanitized_peer(peer),
+        'client_conf': client_conf,
+        'qr_svg': qr_svg_text,
+        'qr_data_uri': qr_data_uri,
+        'applied': applied,
+        'warning': warning,
+    }})
+
+
+@app.route('/api/wg/peers/<peer_id>', methods=['PUT'])
+def api_wg_peer_update(peer_id):
+    """更新设备 name / allowed_mode / enabled，必要时热更新接口。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    try:
+        updates = wg_vpn.validate_peer_update(body)
+    except wg_vpn.WgError as e:
+        return jsonify({'success': False, 'code': 'WG_INVALID',
+                        'message': str(e)}), 400
+    holder = {}
+
+    def _mutate(cur):
+        old_wg = cur.get('wg_vpn') if isinstance(cur.get('wg_vpn'), dict) else {}
+        base = wg_vpn.merge_wg_config(cur)
+        peers = [dict(p) for p in base.get('peers') or []]
+        found = False
+        for i, p in enumerate(peers):
+            if p.get('id') == peer_id:
+                merged = dict(p)
+                merged.update(updates)
+                peers[i] = wg_vpn.validate_peer(merged)
+                holder['peer'] = peers[i]
+                found = True
+                break
+        if not found:
+            return None
+        new_wg = dict(old_wg)
+        new_wg.update({k: v for k, v in base.items() if k != 'peers'})
+        new_wg['peers'] = peers
+        cur['wg_vpn'] = new_wg
+        return cur
+
+    try:
+        result = update_config(_mutate)
+    except wg_vpn.WgError as e:
+        return jsonify({'success': False, 'code': 'WG_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 更新 WireGuard 设备失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_PEER_UPDATE_FAILED',
+                        'message': '更新 WireGuard 设备失败，详情请查看面板日志'}), 500
+    if result is None:
+        return jsonify({'success': False, 'code': 'WG_PEER_NOT_FOUND',
+                        'message': '设备不存在'}), 404
+
+    applied = False
+    warning = ''
+    try:
+        cfg_now = load_config()
+        wg_now = wg_vpn.merge_wg_config(cfg_now)
+        if wg_now.get('enabled'):
+            env = wg_vpn.detect_wg_env(cfg_now)
+            if env.get('ready'):
+                try:
+                    secrets = wg_vpn.load_wg_secrets()
+                    wg_vpn.apply_interface(wg_now, secrets)
+                    applied = True
+                except wg_vpn.WgError as e:
+                    warning = '设备已更新，但热更新 WireGuard 接口失败：%s' % e
+            else:
+                warning = ('设备已更新，但当前环境缺少 WireGuard 工具，'
+                           '接口未更新。安装提示：%s' % env.get('install_hint', ''))
+    except Exception as e:
+        print(f'[ERROR] 热更新 WireGuard 接口失败: {type(e).__name__}: {e}',
+              flush=True)
+        warning = '设备已更新，但同步接口状态失败，详情请查看面板日志'
+    return jsonify({'success': True, 'data': {
+        'peer': wg_vpn.sanitized_peer(holder.get('peer') or {}),
+        'applied': applied,
+        'warning': warning,
+    }})
+
+
+@app.route('/api/wg/peers/<peer_id>', methods=['DELETE'])
+def api_wg_peer_delete(peer_id):
+    """删除设备并清除其私钥/PSK，必要时热更新接口。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+
+    def _mutate(cur):
+        old_wg = cur.get('wg_vpn') if isinstance(cur.get('wg_vpn'), dict) else {}
+        base = wg_vpn.merge_wg_config(cur)
+        peers = [dict(p) for p in base.get('peers') or []]
+        kept = [p for p in peers if p.get('id') != peer_id]
+        if len(kept) == len(peers):
+            return None
+        new_wg = dict(old_wg)
+        new_wg.update({k: v for k, v in base.items() if k != 'peers'})
+        new_wg['peers'] = kept
+        cur['wg_vpn'] = new_wg
+        return cur
+
+    try:
+        result = update_config(_mutate)
+    except Exception as e:
+        print(f'[ERROR] 删除 WireGuard 设备失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_PEER_DELETE_FAILED',
+                        'message': '删除 WireGuard 设备失败，详情请查看面板日志'}), 500
+    if result is None:
+        return jsonify({'success': False, 'code': 'WG_PEER_NOT_FOUND',
+                        'message': '设备不存在'}), 404
+
+    warning = ''
+    secret_cleared = False
+    try:
+        secrets = wg_vpn.load_wg_secrets()
+        if peer_id in secrets.get('peers', {}):
+            secrets['peers'].pop(peer_id, None)
+            wg_vpn.save_wg_secrets(secrets)
+            secret_cleared = True
+    except Exception as e:
+        print(f'[ERROR] 清除 WireGuard 设备密钥失败: {type(e).__name__}: {e}',
+              flush=True)
+        warning = '设备已删除，但清理密钥文件失败，详情请查看面板日志'
+
+    applied = False
+    try:
+        cfg_now = load_config()
+        wg_now = wg_vpn.merge_wg_config(cfg_now)
+        if wg_now.get('enabled'):
+            env = wg_vpn.detect_wg_env(cfg_now)
+            if env.get('ready'):
+                try:
+                    secrets = wg_vpn.load_wg_secrets()
+                    wg_vpn.apply_interface(wg_now, secrets)
+                    applied = True
+                except wg_vpn.WgError as e:
+                    if not warning:
+                        warning = '设备已删除，但热更新 WireGuard 接口失败：%s' % e
+            else:
+                if not warning:
+                    warning = ('设备已删除，但当前环境缺少 WireGuard 工具，'
+                               '接口未更新。安装提示：%s' % env.get('install_hint', ''))
+    except Exception as e:
+        print(f'[ERROR] 热更新 WireGuard 接口失败: {type(e).__name__}: {e}',
+              flush=True)
+        if not warning:
+            warning = '设备已删除，但同步接口状态失败，详情请查看面板日志'
+    return jsonify({'success': True, 'data': {
+        'removed': peer_id,
+        'secret_cleared': secret_cleared,
+        'applied': applied,
+        'warning': warning,
+    }})
+
+
+@app.route('/api/wg/peers/<peer_id>/config', methods=['GET'])
+def api_wg_peer_config(peer_id):
+    """获取指定设备的 WireGuard 客户端配置与二维码。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    try:
+        cfg = load_config()
+        wg_cfg = wg_vpn.merge_wg_config(cfg)
+        peer = None
+        for p in wg_cfg.get('peers') or []:
+            if isinstance(p, dict) and p.get('id') == peer_id:
+                peer = p
+                break
+        if peer is None:
+            return jsonify({'success': False, 'code': 'WG_PEER_NOT_FOUND',
+                            'message': '设备不存在'}), 404
+        secrets = wg_vpn.load_wg_secrets()
+        lan_cidr = cfg.get('lan_subnet4') or '192.168.1.0/24'
+        client_conf = wg_vpn.build_client_conf(
+            wg_cfg, peer, secrets, lan_cidr=lan_cidr)
+        svg = qr_svg.make_qr_svg(client_conf)
+        uri = qr_svg.make_qr_data_uri(client_conf)
+    except wg_vpn.WgError as e:
+        return jsonify({'success': False, 'code': 'WG_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 读取 WireGuard 设备配置失败: {type(e).__name__}: {e}',
+              flush=True)
+        return jsonify({'success': False, 'code': 'WG_PEER_READ_FAILED',
+                        'message': '读取 WireGuard 设备配置失败，详情请查看面板日志'}), 500
+    return jsonify({'success': True, 'data': {
+        'peer': wg_vpn.sanitized_peer(peer),
+        'client_conf': client_conf,
+        'qr_svg': svg,
+        'qr_data_uri': uri,
     }})
 
 
