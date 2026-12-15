@@ -2324,6 +2324,9 @@ function app() {
 
     async generateSpaKeys() {
       if (this.spa.generating) return;
+      if (this.spa.keys_set && !confirm('已有 SPA 密钥。重新生成会使旧密钥立即失效，已配置的客户端需要重新配置。确定继续吗？')) {
+        return;
+      }
       this.spa.generating = true;
       this.spa.error = '';
       this.spa.message = '';
@@ -2346,6 +2349,11 @@ function app() {
       } finally {
         this.spa.generating = false;
       }
+    },
+
+    clearGeneratedSpaKeys() {
+      this.spa.generated = { key_b64: '', hmac_key_b64: '', fwknoprc: '', client_command: '' };
+      this.spa.message = '已清空页面中的密钥明文显示';
     },
 
     // ── 端口敲门成功邮件通知 ─────────────────────────────────────

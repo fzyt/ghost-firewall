@@ -255,6 +255,7 @@ EXPECT = {
     # 中文标签「保存 SPA 配置」里的「保存」太泛，判据靠**英文动作名**。
     'saveSpaConfig':     ('des', '保存 SPA 配置'),
     'generateSpaKeys':   ('des', '生成新密钥'),
+    'clearGeneratedSpaKeys': ('des', '清空密钥显示'),
     # 只读与开窗 ⇒ 普通档
     'loadPublicIp':       ('normal', '查询'),
     'openDhcpHostForm':   ('normal', '新增静态绑定'),

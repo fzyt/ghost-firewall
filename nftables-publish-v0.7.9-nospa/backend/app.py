@@ -2248,6 +2248,13 @@ def validate_config(cfg):
             f"deploy_mode 非法: {mode!r}（合法值 openwrt | linux_gateway）"
         )
 
+    # SPA 单包授权配置校验（端口不得与面板/网关/认证 API/敲门/SSH/DNS 等冲突）
+    if isinstance(cfg.get('spa'), dict):
+        try:
+            spa_fwknop.validate_spa_config(cfg['spa'], cfg)
+        except spa_fwknop.SpaError as e:
+            errs.append(f"spa 配置非法: {e}")
+
     if cfg.get('gateway_enabled'):
         gw_port = cfg.get('gateway_port', 8443)
         api_port = cfg.get('auth_api_port', 8444)
@@ -16635,13 +16642,19 @@ def api_spa_save():
         return jsonify({'success': False, 'code': 'BAD_REQUEST',
                         'message': '请求体必须是 JSON 对象'}), 400
     try:
-        clean = spa_fwknop.validate_spa_config(body)
+        try:
+            current_cfg = load_config()
+        except Exception:
+            current_cfg = {}
+        clean = spa_fwknop.validate_spa_config(body, current_cfg)
         key_b64 = body.get('key_b64')
         hmac_key_b64 = body.get('hmac_key_b64')
         if bool(key_b64) != bool(hmac_key_b64):
             raise spa_fwknop.SpaError('key_b64 与 hmac_key_b64 必须成对提供')
+        new_keys = None
         if key_b64 and hmac_key_b64:
-            spa_fwknop.save_spa_keys(key_b64, hmac_key_b64)
+            # 先校验格式，确认合法后再进入保存阶段。
+            new_keys = spa_fwknop.validate_spa_keys(key_b64, hmac_key_b64)
     except spa_fwknop.SpaError as e:
         return jsonify({'success': False, 'code': 'SPA_INVALID',
                         'message': str(e)}), 400
@@ -16649,6 +16662,26 @@ def api_spa_save():
         print(f'[ERROR] 保存 SPA 配置失败: {type(e).__name__}: {e}', flush=True)
         return jsonify({'success': False, 'code': 'SPA_SAVE_FAILED',
                         'message': '保存 SPA 配置失败，详情请查看面板日志'}), 500
+
+    # 备份旧密钥：如果随后配置落盘失败，回滚密钥，避免密钥与配置不一致。
+    secret_path = spa_fwknop.SPA_SECRET_PATH
+    old_keys = None
+    if new_keys:
+        try:
+            _old = spa_fwknop.load_spa_keys(secret_path)
+            if _old.get('key_b64') and _old.get('hmac_key_b64'):
+                old_keys = _old
+        except Exception:
+            old_keys = None
+        try:
+            spa_fwknop.save_spa_keys(new_keys[0], new_keys[1], secret_path)
+        except spa_fwknop.SpaError as e:
+            return jsonify({'success': False, 'code': 'SPA_INVALID',
+                            'message': str(e)}), 400
+        except Exception as e:
+            print(f'[ERROR] 写 SPA 密钥失败: {type(e).__name__}: {e}', flush=True)
+            return jsonify({'success': False, 'code': 'SPA_SAVE_FAILED',
+                            'message': '保存 SPA 配置失败，详情请查看面板日志'}), 500
 
     def _mutate(cfg):
         cfg['spa'] = clean
@@ -16658,12 +16691,35 @@ def api_spa_save():
         update_config(_mutate)
     except Exception as e:
         print(f'[ERROR] 写 SPA 配置落盘失败: {type(e).__name__}: {e}', flush=True)
+        if new_keys:
+            try:
+                if old_keys:
+                    spa_fwknop.save_spa_keys(old_keys['key_b64'],
+                                             old_keys['hmac_key_b64'],
+                                             secret_path)
+                else:
+                    try:
+                        os.unlink(secret_path)
+                    except FileNotFoundError:
+                        pass
+                    spa_fwknop.clear_spa_key_cache(secret_path)
+            except Exception as rollback_err:
+                print(f'[ERROR] 回滚 SPA 密钥失败: '
+                      f'{type(rollback_err).__name__}: {rollback_err}', flush=True)
         return jsonify({'success': False, 'code': 'SPA_SAVE_FAILED',
                         'message': '保存 SPA 配置失败，详情请查看面板日志'}), 500
 
-    watcher = spa_fwknop.get_watcher()
-    if watcher is not None:
-        watcher.reload()
+    try:
+        if clean.get('enabled'):
+            watcher = spa_fwknop.start_watcher(load_config,
+                                               nft_writer=_spa_nft_writer)
+            watcher.reload()
+        else:
+            watcher = spa_fwknop.get_watcher()
+            if watcher is not None:
+                watcher.stop()
+    except Exception as e:
+        print(f'[WARN] 同步 SPA 监听线程失败: {type(e).__name__}: {e}', flush=True)
     try:
         cfg = load_config()
         data = spa_fwknop.get_spa_view(cfg)
@@ -16967,10 +17023,11 @@ def _start_servers():
     except Exception as e:
         print(f'[WARN] 启动敲门邮件监听线程失败（不影响面板）: {type(e).__name__}: {e}', flush=True)
 
-    # SPA 单包授权监听：只有配置里 spa.enabled=true 时才会真正绑端口，
-    # 线程本身先起来 ⇒ 面板上打开开关后无需重启即可生效。
+    # SPA 单包授权监听：仅在 spa.enabled=true 时启动；面板上打开开关时
+    # api_spa_save 会按需调用 start_watcher，禁用时不会空转轮询。
     try:
-        spa_fwknop.start_watcher(load_config, nft_writer=_spa_nft_writer)
+        if spa_fwknop.merge_spa_config(load_config()).get('enabled'):
+            spa_fwknop.start_watcher(load_config, nft_writer=_spa_nft_writer)
     except Exception as e:
         print(f'[WARN] 启动 SPA 监听线程失败（不影响面板）: {type(e).__name__}: {e}', flush=True)
 

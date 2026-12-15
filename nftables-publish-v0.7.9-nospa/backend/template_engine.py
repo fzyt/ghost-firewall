@@ -35,23 +35,91 @@ _KNOCK_UDP_RE = re.compile(
     r'\$KNOCK3_PORT\s*,\s*\$KNOCK4_PORT\s*\}|\$KNOCK[1-4]_PORT)(?![A-Za-z0-9_])')
 _KNOCK_TCP_PREFIX = 'tcp flags & (fin|syn|rst|ack) == syn tcp dport '
 
-# SPA 单包授权（fwknop 兼容）的放行规则锚点。
+# SPA 单包授权（fwknop 兼容）的放行规则与逐源限速集合。
 #
 # 为什么在**渲染阶段**注入而不是改模板文件：模板里的锚点行是变异脚本的
 # 改写目标（tests/mutation_check_*.py 靠字符串锚点定位），动模板会打断
 # 那些锚点；而「关掉 SPA 时渲染结果逐字节不变」也要求模板本身不被改。
 #
-# 为什么排在敲门跳转之前：input 链末尾是 drop，SPA 包必须先被 accept
-# 才到得了面板的 UDP 监听端口。
-_SPA_KNOCK_JUMP_RE = re.compile(
-    r'^([ \t]*)meta nfproto ipv4 udp dport \{ \$KNOCK1_PORT, \$KNOCK2_PORT, '
-    r'\$KNOCK3_PORT, \$KNOCK4_PORT \} jump knock\w*$', re.M)
+# 2026-12-15 安全加固要点：
+#   · 绝不匹配任意 jump knock\w* 再 count=1。OpenWrt 模板里输入链出现得
+#     更早的是 chain input_lan 的 jump knock_lan，旧正则会误插到 LAN 链，
+#     结果 WAN 侧永远走不到 SPA（公网不可达），LAN 反而放通。
+#   · 只在目标 WAN 链里精确按 jump knock_wan_v4/v6（云主机：jump knock_v4/v6）
+#     定位；目标链分别是 OpenWrt 的 input_wan 和云主机的 input。
+#   · 限速必须挂在逐源 dynamic set 元素上（spa_rate4/spa_rate6）。规则级
+#     limit 是全局单桶，任意公网 IP 超过阈值就能耗光令牌桶，让所有合法
+#     SPA 包被丢弃（与敲门链 knock_rate4 的修复同理，见模板 48-68 行注释）。
+#   · 关掉 SPA 时**原样返回** —— 渲染结果必须与改动前逐字节一致。
+_SPA_RATE_SETS_BLOCK = """    set spa_rate4 {
+        type ipv4_addr;
+        flags dynamic,timeout;
+        timeout 2m;
+    }
+    set spa_rate6 {
+        type ipv6_addr;
+        flags dynamic,timeout;
+        timeout 2m;
+    }"""
+_SPA_RULE_V4_FMT = ('        meta nfproto ipv4 udp dport %d '
+                    'add @spa_rate4 { ip saddr limit rate 5/minute burst 5 packets } '
+                    'accept comment "spa-fwknop-v4"')
+_SPA_RULE_V6_FMT = ('        meta nfproto ipv6 udp dport %d '
+                    'add @spa_rate6 { ip6 saddr limit rate 5/minute burst 5 packets } '
+                    'accept comment "spa-fwknop-v6"')
+
+
+def _spa_chain_spec(template):
+    """按模板表名返回 (table_line, chain_name, jump4, jump6)；认不出返回 None。
+
+    只认两份受控模板里的确切表名和链名，绝不靠模糊匹配 jump knock。
+    """
+    if re.search(r'^table inet ghost_fw \{$', template, re.M):
+        return ('table inet ghost_fw {', 'input', 'knock_v4', 'knock_v6')
+    if re.search(r'^table inet fw4 \{$', template, re.M):
+        return ('table inet fw4 {', 'input_wan',
+                'knock_wan_v4', 'knock_wan_v6')
+    return None
+
+
+def _find_chain_span(lines, chain_name):
+    """返回链头/链尾在 lines 里的行号（含边界）；找不到返回 None。"""
+    start = None
+    hdr = re.compile(r'^\s*chain\s+' + re.escape(chain_name) + r'\s*\{\s*$')
+    for i, line in enumerate(lines):
+        if hdr.match(line):
+            start = i
+            break
+    if start is None:
+        return None
+    depth = 0
+    for j in range(start, len(lines)):
+        raw = lines[j]
+        if raw.lstrip().startswith('#'):
+            continue
+        depth += raw.count('{') - raw.count('}')
+        if depth <= 0 and j > start:
+            return (start, j)
+    return None
+
+
+def _find_spa_jump_line(lines, span, jump_name):
+    """在指定链区间里找未注释的精确 jump 行。"""
+    jump_re = re.compile(r'jump\s+' + re.escape(jump_name) + r'\s*$')
+    for i in range(span[0] + 1, span[1]):
+        line = lines[i]
+        if line.lstrip().startswith('#'):
+            continue
+        if jump_re.search(line) and '$KNOCK1_PORT' in line:
+            return i
+    return None
 
 
 def _inject_spa_rule(template, spa_enabled, spa_port):
-    """SPA 开启时，在敲门跳转前插一行限速放行规则。
+    """SPA 开启时注入逐源限速集合与按协议分流的放行规则。
 
-    关掉时**原样返回** —— 渲染结果必须与改动前逐字节一致。
+    关掉或端口非法时**原样返回** —— 渲染结果必须与改动前逐字节一致。
+    目标链/跳转行找不到时也原样返回（fail-closed，绝不误插到别的链）。
     """
     if str(spa_enabled or '').strip().lower() != 'true':
         return template
@@ -61,18 +129,33 @@ def _inject_spa_rule(template, spa_enabled, spa_port):
         return template
     if port < 1 or port > 65535:
         return template
-    rule = ('udp dport %d limit rate 5/second burst 10 packets accept '
-            'comment "spa-fwknop"' % port)
-
-    def _repl(m):
-        # 用 lambda 而不是字符串：re.sub 会把 replacement 里的 \ 反斜杠
-        # 当成转义指令（与本文件第 3 步的注释同源问题）。
-        return '%s%s\n%s' % (m.group(1), rule, m.group(0))
-
-    out, n = _SPA_KNOCK_JUMP_RE.subn(_repl, template, count=1)
-    if not n:
-        print('[WARN] 模板里找不到敲门跳转锚点，SPA 放行规则未注入', flush=True)
-    return out
+    spec = _spa_chain_spec(template)
+    if spec is None:
+        print('[WARN] 模板里认不出受控表名，SPA 放行规则未注入', flush=True)
+        return template
+    table_line, chain_name, jump4, jump6 = spec
+    lines = template.split('\n')
+    try:
+        table_idx = lines.index(table_line)
+    except ValueError:
+        print('[WARN] 模板里找不到表定义行，SPA 放行规则未注入', flush=True)
+        return template
+    span = _find_chain_span(lines, chain_name)
+    if span is None:
+        print('[WARN] 模板里找不到 %s 链，SPA 放行规则未注入' % chain_name,
+              flush=True)
+        return template
+    j4 = _find_spa_jump_line(lines, span, jump4)
+    j6 = _find_spa_jump_line(lines, span, jump6)
+    if j4 is None or j6 is None:
+        print('[WARN] %s 链里找不到敲门跳转行，SPA 放行规则未注入' % chain_name,
+              flush=True)
+        return template
+    # 先插后面的行，避免前面的插入让行号偏移。
+    lines[j6:j6] = [_SPA_RULE_V6_FMT % port]
+    lines[j4:j4] = [_SPA_RULE_V4_FMT % port]
+    lines[table_idx + 1:table_idx + 1] = _SPA_RATE_SETS_BLOCK.split('\n')
+    return '\n'.join(lines)
 
 
 def split_list_elem(raw):

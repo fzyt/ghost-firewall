@@ -1215,16 +1215,19 @@
             <div>
               <label class="block text-xs font-medium text-gray-600 mb-1">key_b64</label>
               <textarea readonly x-model="spa.generated.key_b64" rows="2"
+                autocomplete="off" spellcheck="false" autocapitalize="off"
                 class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
             </div>
             <div>
               <label class="block text-xs font-medium text-gray-600 mb-1">hmac_key_b64</label>
               <textarea readonly x-model="spa.generated.hmac_key_b64" rows="2"
+                autocomplete="off" spellcheck="false" autocapitalize="off"
                 class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
             </div>
             <div>
               <label class="block text-xs font-medium text-gray-600 mb-1">~/.fwknoprc 片段</label>
               <textarea readonly x-model="spa.generated.fwknoprc" rows="4"
+                autocomplete="off" spellcheck="false" autocapitalize="off"
                 class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
             </div>
           </div>
@@ -1240,6 +1243,10 @@
             <button type="button" @click="generateSpaKeys()" :disabled="spa.generating"
               class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
               <span x-text="spa.generating ? '生成中...' : '生成新密钥'"></span>
+            </button>
+            <button type="button" @click="clearGeneratedSpaKeys()" x-show="spa.generated.key_b64"
+              class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+              <span>清空密钥显示</span>
             </button>
           </div>
         </div>
