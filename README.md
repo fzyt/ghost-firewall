@@ -1,7 +1,7 @@
 # Ghost Firewall
 
-> 跑在 OpenWrt 上的 **nftables 防火墙 Web 管理面板**
-> 规则管理 · 端口敲门 · 端口转发 · DDNS · **带认证的反向代理网关**
+> 跑在 OpenWrt 路由器与 Debian / Ubuntu 云主机上的 **nftables 防火墙 Web 管理面板**
+> 规则管理 · 端口敲门 / SPA · 端口转发 · DDNS · **带认证的反向代理网关**
 
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](./LICENSE)
 [![OpenWrt](https://img.shields.io/badge/OpenWrt-24.10%20%7C%2025.x-00c875.svg)](https://openwrt.org/)
@@ -9,15 +9,15 @@
 [![Frontend](https://img.shields.io/badge/frontend-Alpine.js%20%2B%20Tailwind-2b8a76.svg)](./nftables-publish-v0.7.9-nospa/frontend/assets/alpine.js)
 [![Version](https://img.shields.io/badge/version-v0.20.0-orange.svg)](./nftables-publish-v0.7.9-nospa/VERSION)
 
-Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路由器上的轻量防火墙控制台。
+Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路由器或 Debian / Ubuntu 云服务器上的轻量防火墙控制台。
 它把 nftables 规则的日常操作搬到一个自签证书的 HTTPS 面板里，同时把「把内网服务暴露到公网」
 这件事收敛成一个 **必须先认证的单端口网关**。
 
-**一句话：给家用 / 家庭实验室路由器用的、零构建、默认不裸露公网的防火墙控制面板。**
+**一句话：给家用 / 家庭实验室路由器与 Debian / Ubuntu 云主机用的、零构建、默认不裸露公网的防火墙控制面板。**
 
 - **零构建** —— 纯 Python 标准库后端 + 原生前端，`git clone` 下来就能跑，没有 npm / webpack / 依赖树
 - **零 CDN** —— Alpine.js 与 Tailwind 全部随包分发，前端不连任何外部域名，因此 CSP 可以开得很死
-- **默认不裸奔** —— v0.8.0 起管理面板 **只在局域网可达**，公网入口只有一个需要认证的网关
+- **默认不裸奔** —— v0.8.0 起管理面板 **只在局域网或回环地址可达**，公网入口只有一个需要认证的网关
 
 ---
 
@@ -39,7 +39,9 @@ Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路�
 | 模块 | 说明 |
 |------|------|
 | **认证网关** | 单端口汇聚所有服务，按路径前缀区分，公网访问需认证 |
-| **端口敲门** | 自定义 4 端口敲门序列，敲对才把来源 IP 加进白名单；敲门成功可自动发送 SMTP 邮件通知（支持 QQ 邮箱等） |
+| **端口敲门与 SPA** | 自定义 4 端口敲门序列，支持 **TCP / UDP 协议自选**（TCP 仅匹配纯 SYN），敲对才把来源 IP 加进白名单；新增 **fwknop 2.6.11 原生兼容 SPA 单包授权**：AES-256-CBC + HMAC-SHA256、逐源限速、`/tmp` 持久化防重放、三档源 IP 校验（`source_only` / `strict_match` 双向绑定防 MITM 截包 / `packet_ip`）与停机隐身（屏蔽发往 WAN 的端口不可达 ICMP） |
+| **通知渠道** | 敲门成功与 SPA 授权支持 **SMTP 邮件 + Webhook** 独立开关；Webhook 支持钉钉 / 飞书 / 企微 / Bark / 通用 JSON，并可推送 **DDNS 更新通知**（可选隐藏公网 IP） |
+| **多平台支持** | OpenWrt 24.10（opkg）/ 25.x（apk），以及 **Debian / Ubuntu 云主机模式**：独立 `table inet ghost_fw` 不清 Docker 等宿主机规则，面板仅绑定 `127.0.0.1:5443` 经 SSH 隧道访问，安装时可选择放行 SSH 端口 |
 | **端口转发** | TCP / UDP 转发，IPv4 / IPv6 双栈 |
 | **反代管理** | Nginx 反向代理，SSL 证书（手动上传 + ACME 自动申请），多 DNS 服务商；路径改写**新建时自动探测上游**，不用手填 |
 | **DDNS** | 通用 DDNS + 阿里云 DDNS，多 DNS 服务商，支持 IPv6 来源地址选择 |
@@ -59,7 +61,9 @@ Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路�
 
 ## 快速开始
 
-要求 OpenWrt 系统（24.10 的 opkg 或 25.x 的 apk 包管理器），一条命令安装：
+### OpenWrt（24.10 的 opkg 或 25.x 的 apk 包管理器）
+
+一条命令安装：
 
 ```bash
 wget -O /tmp/setup.sh \
@@ -69,6 +73,7 @@ sh /tmp/setup.sh
 
 脚本会自动探测包管理器、装齐依赖（python3 / flask / nftables-json / nginx-full 等）、
 生成自签证书、落地配置并注册开机自启。装完访问 `https://<路由器IP>:5443` 即可。
+拉取发布归档时优先 `codeload.github.com`，并支持 `GH_PROXY` 代理前缀，主源失败会自动切换备用源。
 
 覆盖安装（重跑一遍）加 `--force`：
 
@@ -76,7 +81,25 @@ sh /tmp/setup.sh
 sh /tmp/setup.sh --force
 ```
 
-### 装之前值得知道的三件事
+### Debian / Ubuntu 云服务器
+
+支持 Debian 11 / 12 / 13、Ubuntu 22.04 / 24.04（systemd），一条命令安装：
+
+```bash
+curl -fsSL -o /tmp/setup-linux.sh https://raw.githubusercontent.com/fzyt/ghost-firewall/main/nftables-publish-v0.7.9-nospa/setup/setup-linux.sh && sudo bash /tmp/setup-linux.sh
+```
+
+云主机模式使用独立 `table inet ghost_fw`，不会清掉 Docker 等宿主机规则；安装脚本不写宿主机现有 nftables 配置。
+面板只监听 `127.0.0.1:5443`，通过 SSH 隧道访问：
+
+```bash
+ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<服务器IP>
+# 浏览器打开 https://127.0.0.1:5443
+```
+
+安装时可用 `--ssh-port <端口>` 直放 SSH，或 `--no-ssh-open` 不直放（仅靠敲门 / 白名单进入）。
+
+### OpenWrt 装之前值得知道的三件事
 
 1. **overlay 至少留 80~90MB。** 实测全新安装（OpenWrt 25.12.5 x86_64，overlay 共 86.4MB）
    装完依赖 + 项目代码后已用 56MB、剩 27MB。这条是靠 `apk add --no-cache`（不落包缓存）
@@ -118,7 +141,8 @@ sh /tmp/setup.sh --force
 ├── LICENSE                       # GPL-3.0
 ├── nftables-publish-v0.7.9-nospa/ # 项目本体
 │   ├── setup/
-│   │   ├── setup.sh              # 一键安装脚本（全新设备）
+│   │   ├── setup.sh              # 一键安装脚本（OpenWrt）
+│   │   ├── setup-linux.sh        # 一键安装脚本（Debian / Ubuntu 云主机）
 │   │   ├── SETUP.md              # 装机细节与 OpenWrt 25.x 已知问题
 │   │   ├── vendor/               # 随包分发的 acme.sh 等第三方组件
 │   │   └── knock-*.sh|.py|.ps1   # 端口敲门客户端（LAN / WAN）
@@ -135,7 +159,7 @@ sh /tmp/setup.sh --force
 │   ├── tools/
 │   │   ├── deploy.sh             # 升级部署脚本（开发机执行，SSH 驱动设备）
 │   │   └── verify-fixes.sh       # 真机复验
-│   └── tests/                    # 110 个测试文件 + 74 个变异脚本
+│   └── tests/                    # 90 个行为测试（test_*.py）+ 74 个变异脚本
 ├── 04-文档/                      # 常见问题解决指南
 ├── 报告/                         # 安全审查报告、问题清单、真机测试记录
 └── *.md                          # 设计文档与历史审查 / 验收报告
@@ -163,7 +187,7 @@ sh /tmp/setup.sh --force
 ```bash
 cd nftables-publish-v0.7.9-nospa
 
-# 全量回归（行为级测试 + 74 个变异脚本，零外部依赖）
+# 全量回归（90 个行为测试 + 74 个变异脚本，零外部依赖）
 bash tests/run_all.sh
 
 # 真浏览器 e2e（playwright-core + Chromium，装在仓库外）
@@ -189,24 +213,38 @@ bash tests/run-e2e.sh portal    # 认证门户全链路
 
 ## English
 
-**Ghost Firewall** is a lightweight web control panel for nftables that runs on OpenWrt routers.
+**Ghost Firewall** is a lightweight web control panel for nftables that runs on OpenWrt routers and Debian / Ubuntu cloud servers.
 
 - **Zero build step** — Python standard library backend + native frontend. No npm, no bundler, no dependency tree.
 - **Zero CDN** — Alpine.js and Tailwind are vendored locally, so the Content-Security-Policy can be strict.
-- **Not exposed by default** — since v0.8.0 the admin panel is LAN-only; the single public entry point is an
-  authenticated reverse-proxy gateway.
-- **Features** — firewall rules, port knocking (with optional SMTP email notification on success),
-  port forwarding, DDNS, DNS settings (upstream resolvers, local domain records, DHCP-provided DNS
-  and LAN DNS anti-bypass), Nginx reverse proxy with ACME-managed certificates, IP allow/deny lists,
-  geo-blocking, log management and export.
+- **Not exposed by default** — since v0.8.0 the admin panel is LAN-only (loopback-only on cloud servers);
+  the single public entry point is an authenticated reverse-proxy gateway.
+- **Features** — firewall rules; port knocking with selectable TCP/UDP protocol and fwknop 2.6.11
+  compatible SPA (AES-256-CBC + HMAC-SHA256, per-source rate limiting, persistent replay protection,
+  three source-IP modes including strict binding against MITM preemption, and stealth output rules);
+  notifications via independent SMTP email and Webhook channels (DingTalk, Feishu, WeCom, Bark, generic
+  JSON, including optional DDNS update notifications with optional IP redaction); port forwarding, DDNS,
+  DNS settings (upstream resolvers, local domain records, DHCP-provided DNS and LAN DNS anti-bypass),
+  Nginx reverse proxy with ACME-managed certificates, IP allow/deny lists, geo-blocking, log management
+  and export.
   Reverse-proxy path rewriting is **auto-detected when a rule is created** — no manual
   prefix or toggle to fill in.
+- **Platforms** — OpenWrt (24.10 / opkg or 25.x / apk) and Debian / Ubuntu cloud servers
+  (dedicated `table inet ghost_fw` that leaves Docker rules intact; panel binds only to
+  `127.0.0.1:5443` and is reached through an SSH tunnel; optional SSH port allowance).
 - **Install** — one command on OpenWrt (24.10 / opkg or 25.x / apk):
 
 ```bash
 wget -O /tmp/setup.sh \
   https://raw.githubusercontent.com/fzyt/ghost-firewall/main/nftables-publish-v0.7.9-nospa/setup/setup.sh
 sh /tmp/setup.sh
+```
+
+Or one command on Debian / Ubuntu, then open the panel through an SSH tunnel:
+
+```bash
+curl -fsSL -o /tmp/setup-linux.sh https://raw.githubusercontent.com/fzyt/ghost-firewall/main/nftables-publish-v0.7.9-nospa/setup/setup-linux.sh && sudo bash /tmp/setup-linux.sh
+ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<server-ip>
 ```
 
 License: GPL-3.0-or-later.
