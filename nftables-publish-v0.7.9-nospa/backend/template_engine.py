@@ -67,6 +67,14 @@ _SPA_RULE_V4_FMT = ('        meta nfproto ipv4 udp dport %d '
 _SPA_RULE_V6_FMT = ('        meta nfproto ipv6 udp dport %d '
                     'add @spa_rate6 { ip6 saddr limit rate 5/minute burst 5 packets } '
                     'accept comment "spa-fwknop-v6"')
+# 停机隐身：watcher 停止或崩溃后，nft accept 仍会把包送进本机协议栈，
+# UDP 62201 无监听 socket 时内核会回 ICMP Port Unreachable。该链只丢弃
+# 发往 WAN（OpenWrt）或非回环（云主机）的端口不可达，避免外部据此探测。
+_SPA_STEALTH_CHAIN_FMT = """    chain output_spa_stealth {
+        type filter hook output priority filter; policy accept;
+        %s icmp type destination-unreachable icmp code port-unreachable drop comment "spa-stealth-v4"
+        %s icmpv6 type destination-unreachable icmpv6 code port-unreachable drop comment "spa-stealth-v6"
+    }"""
 
 
 def _spa_chain_spec(template):
@@ -100,6 +108,19 @@ def _find_chain_span(lines, chain_name):
         depth += raw.count('{') - raw.count('}')
         if depth <= 0 and j > start:
             return (start, j)
+    return None
+
+
+def _find_table_close_line(lines, table_idx):
+    """返回 table 定义对应的闭合花括号行号；找不到返回 None。"""
+    depth = 0
+    for i in range(table_idx, len(lines)):
+        raw = lines[i]
+        if raw.lstrip().startswith('#'):
+            continue
+        depth += raw.count('{') - raw.count('}')
+        if depth <= 0 and i > table_idx:
+            return i
     return None
 
 
@@ -151,6 +172,16 @@ def _inject_spa_rule(template, spa_enabled, spa_port):
         print('[WARN] %s 链里找不到敲门跳转行，SPA 放行规则未注入' % chain_name,
               flush=True)
         return template
+    table_close = _find_table_close_line(lines, table_idx)
+    if table_close is None:
+        print('[WARN] 模板里找不到表结束花括号，SPA 规则未注入', flush=True)
+        return template
+    if table_line == 'table inet fw4 {':
+        oif = 'oifname $WAN_IF'
+    else:
+        oif = 'oifname != "lo"'
+    lines[table_close:table_close] = (
+        _SPA_STEALTH_CHAIN_FMT % (oif, oif)).split('\n')
     # 先插后面的行，避免前面的插入让行号偏移。
     lines[j6:j6] = [_SPA_RULE_V6_FMT % port]
     lines[j4:j4] = [_SPA_RULE_V4_FMT % port]

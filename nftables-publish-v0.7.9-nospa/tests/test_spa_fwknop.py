@@ -941,14 +941,16 @@ def _chain_block(lines, chain_name):
 for plat in ("openwrt", "linux_server"):
     _v = _vars(plat)
     _head = _head_render(plat, dict(_v))
+    _off = template_engine.generate_rules(
+        dict(_v, SPA_ENABLED="false", SPA_PORT="62201"), {})
     if _head is None:
         skip("%s 关闭时逐字节不变" % plat, "拿不到 git HEAD 版本")
     else:
-        _off = template_engine.generate_rules(
-            dict(_v, SPA_ENABLED="false", SPA_PORT="62201"), {})
         check("%s 模板 spa_enabled=False 时与改动前逐字节一致" % plat,
               _off == _head,
               "长度 %d vs %d" % (len(_off), len(_head)))
+    check("%s 模板 spa_enabled=False 时不含 output_spa_stealth" % plat,
+          "output_spa_stealth" not in _off)
 
     _on = template_engine.generate_rules(
         dict(_v, SPA_ENABLED="true", SPA_PORT="62201"), {})
@@ -977,6 +979,27 @@ for plat in ("openwrt", "linux_server"):
         _on))
     check("%s 注入逐源动态限速集合 spa_rate4/spa_rate6" % plat,
           _set4_ok and _set6_ok)
+    _stealth = _chain_block(_lines, "output_spa_stealth")
+    _stealth_text = ("\n".join(_lines[_stealth[0]:_stealth[1] + 1])
+                     if _stealth else "")
+    _tbl_name = "table inet fw4 {" if plat == "openwrt" else "table inet ghost_fw {"
+    _tbl_start = next((i for i, l in enumerate(_lines)
+                       if l.strip() == _tbl_name), None)
+    _tbl_close = next((i for i in range(_tbl_start + 1, len(_lines))
+                       if _lines[i].startswith("}")), None) if _tbl_start is not None else None
+    _oif = "oifname $WAN_IF" if plat == "openwrt" else 'oifname != "lo"'
+    check("%s 注入 output_spa_stealth 输出链且位于目标表内" % plat,
+          _stealth is not None and _tbl_start is not None and _tbl_close is not None
+          and _tbl_start < _stealth[0] < _tbl_close
+          and ("type filter hook output priority filter; policy accept;"
+               in _stealth_text),
+          "span=%s table=%s..%s" % (_stealth, _tbl_start, _tbl_close))
+    check("%s 隐身链限定 %s 且含 v4/v6 port-unreachable drop" % (plat, _oif),
+          (_oif + ' icmp type destination-unreachable icmp code port-unreachable '
+           'drop comment "spa-stealth-v4"') in _stealth_text
+          and (_oif + ' icmpv6 type destination-unreachable icmpv6 code '
+               'port-unreachable drop comment "spa-stealth-v6"') in _stealth_text,
+          _stealth_text[:400])
 
     if plat == "openwrt":
         _wan = _chain_block(_lines, "input_wan")
@@ -1012,14 +1035,16 @@ for plat in ("openwrt", "linux_server"):
         dict(_v, SPA_ENABLED="true", SPA_PORT="abc"), {})
     check("%s 端口非法时不注入任何规则/集合" % plat,
           "spa-fwknop" not in _bad and "spa_rate4" not in _bad
-          and "spa_rate6" not in _bad)
+          and "spa_rate6" not in _bad
+          and "output_spa_stealth" not in _bad)
 
     _tcp = template_engine.generate_rules(
         dict(_v, SPA_ENABLED="true", SPA_PORT="62201",
              KNOCK_PROTOCOL="tcp"), {})
     check("%s TCP 敲门模式下 SPA 规则仍在（UDP 放行不受影响）" % plat,
           'comment "spa-fwknop-v4"' in _tcp
-          and 'comment "spa-fwknop-v6"' in _tcp)
+          and 'comment "spa-fwknop-v6"' in _tcp
+          and "output_spa_stealth" in _tcp)
 
 # 真 nft 语法验收
 _nft_bin = os.environ.get("NFT_BIN") or shutil.which("nft")
@@ -1039,8 +1064,11 @@ else:
                 f.write(_rules)
             _pr = subprocess.run([_unshare, "-Urn", "--", _nft_bin, "-f", _tf],
                                  capture_output=True, text=True, timeout=120)
-            check("%s SPA 规则在隔离 netns 里加载 0 语法错误" % plat,
-                  _pr.returncode == 0,
+            check("%s 带 output_spa_stealth 的 SPA 规则在隔离 netns 里加载 0 语法错误" % plat,
+                  "output_spa_stealth" in _rules
+                  and 'comment "spa-stealth-v4"' in _rules
+                  and 'comment "spa-stealth-v6"' in _rules
+                  and _pr.returncode == 0,
                   "rc=%s stderr=%s" % (_pr.returncode,
                                       (_pr.stderr or "").strip()[:300]))
 

@@ -12,6 +12,7 @@
 覆盖 H1-H3、M1-M7、L1、L3、L4：
   H1 OpenWrt 精准注入 input_wan / 位于 jump knock 之前
   H3 逐源分桶限速集合与规则
+  ST output_spa_stealth 停机隐身链注入与 WAN/非回环限定
   H2 非 ASCII 预筛 + handle_packet 最外层兜底
   M1 解密前重放拦截 + nft 失败不提前封存
   M2 禁止放行地址与 % 作用域
@@ -316,6 +317,25 @@ MUTATIONS = [
         self._persist(snapshot)""",
        """            snapshot = dict(self._items)
         pass""")]),
+
+    # ST: 摘掉 output_spa_stealth 停机隐身链注入
+    ('ST  去掉 output_spa_stealth 输出链注入',
+     TPL,
+     [(r"""    lines[table_close:table_close] = (
+        _SPA_STEALTH_CHAIN_FMT % (oif, oif)).split('\n')""",
+       """    pass""")]),
+
+    # ST: OpenWrt 隐身链丢掉 oifname $WAN_IF 限定
+    ('ST  output_spa_stealth 去掉 oifname $WAN_IF 限定',
+     TPL,
+     [("        oif = 'oifname $WAN_IF'",
+       "        oif = ''")]),
+
+    # ST: 云主机隐身链丢掉 oifname != "lo" 限定
+    ('ST  output_spa_stealth 去掉 oifname != "lo" 限定',
+     TPL,
+     [("        oif = 'oifname != \"lo\"'",
+       "        oif = ''")]),
 
     # L1: 去掉用户名字符集/长度白名单
     ('L1  用户名字符集/长度白名单失效',
