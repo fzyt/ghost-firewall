@@ -98,6 +98,8 @@ os.environ.update({
     "AUTH_AUDIT_LOG": os.path.join(APP_TD, "audit.log"),
     # 密钥文件路径：必须在 import spa_fwknop 之前设（模块级常量）。
     "NFTWEB_SPA_SECRET_FILE": SPA_SECRET,
+    # 重放缓存持久化路径：同样在 import 前设，避免污染真实 /tmp 文件。
+    "NFTWEB_SPA_REPLAY_FILE": os.path.join(APP_TD, "spa-replay.json"),
 })
 
 import spa_fwknop            # noqa: E402
@@ -172,8 +174,16 @@ class FakeNotify:
         return True
 
 
+_REPLAY_SEQ = [0]
+
+
+def _fresh_replay_path(tag="r"):
+    _REPLAY_SEQ[0] += 1
+    return os.path.join(APP_TD, "replay-%s-%d.json" % (tag, _REPLAY_SEQ[0]))
+
+
 def _watcher(cfg=None, nft=None, notify=None, secret=None, loader=None,
-             platform=None):
+             platform=None, replay_path=None):
     conf = {"enabled": True, "port": 62201, "allow_ttl": 18000,
             "max_skew": 120, "use_source_ip": True}
     conf.update(cfg or {})
@@ -189,6 +199,8 @@ def _watcher(cfg=None, nft=None, notify=None, secret=None, loader=None,
         nft_writer=nft or FakeNft(),
         notify=notify or FakeNotify(),
         secret_path=secret or SPA_SECRET,
+        replay_path=(replay_path if replay_path is not None
+                     else _fresh_replay_path("w")),
     )
 
 
@@ -647,9 +659,9 @@ _w4 = _watcher({"use_source_ip": False}, nft=_nft4)
 _anyip = spa_fwknop.build_spa_packet(KEYS["key_b64"], KEYS["hmac_key_b64"],
                                      access="0.0.0.0,tcp/22")
 _r = _w4.handle_packet(_anyip.encode("ascii"), "203.0.113.9")
-check("use_source_ip=False 且包内为 0.0.0.0 时回落到真实源 IP",
-      _r.get("ok") and _r.get("ip") == "203.0.113.9",
-      "实际=%r" % _r.get("ip"))
+check("use_source_ip=False(packet_ip) 拒绝包内 0.0.0.0（不再回落真实源 IP）",
+      _r.get("ok") is False and not _nft4.calls,
+      "实际=%r reason=%s" % (_r.get("ip"), str(_r.get("reason"))[:80]))
 
 for _bad_access in ("::,tcp/8443", "::1,tcp/8443", "127.0.0.1,tcp/8443",
                     "127.0.0.5,tcp/8443", "224.0.0.1,tcp/8443",
@@ -679,6 +691,113 @@ _rloop = _wloop.handle_packet(PK.encode("ascii"), "127.0.0.1")
 check("保留本地回环源 IP 127.0.0.1 兼容（用于本地测试）",
       _rloop.get("ok") is True and _rloop.get("ip") == "127.0.0.1",
       str(_rloop)[:100])
+
+# ══════════════════════════════════════════════════════════════════════
+sec("4b. source_ip_mode 三档来源 IP 策略")
+
+
+def _spa_mode_conf(**kw):
+    raw = {"enabled": True, "port": 62201, "allow_ttl": 18000,
+           "max_skew": 120}
+    raw.update(kw)
+    return spa_fwknop.validate_spa_config(raw)
+
+
+_dc = _spa_mode_conf()
+check("source_ip_mode 默认 source_only 且 use_source_ip=True",
+      _dc.get("source_ip_mode") == "source_only"
+      and _dc.get("use_source_ip") is True)
+check("旧配置 use_source_ip=True 映射 source_only",
+      _spa_mode_conf(use_source_ip=True).get("source_ip_mode") == "source_only")
+_dc_false = _spa_mode_conf(use_source_ip=False)
+check("旧配置 use_source_ip=False 映射 packet_ip",
+      _dc_false.get("source_ip_mode") == "packet_ip"
+      and _dc_false.get("use_source_ip") is False)
+for _mode, _want_bool in (("source_only", True),
+                          ("strict_match", True),
+                          ("packet_ip", False)):
+    _mc = _spa_mode_conf(source_ip_mode=_mode)
+    check("source_ip_mode=%s 合法且同步 use_source_ip=%s" % (_mode, _want_bool),
+          _mc.get("source_ip_mode") == _mode
+          and _mc.get("use_source_ip") is _want_bool)
+_strict_precedence = _spa_mode_conf(source_ip_mode="strict_match",
+                                    use_source_ip=False)
+check("同时传 source_ip_mode 与 use_source_ip 时以 source_ip_mode 为准",
+      _strict_precedence.get("source_ip_mode") == "strict_match"
+      and _strict_precedence.get("use_source_ip") is True)
+_must_reject("M2：source_ip_mode 非法值被拒绝",
+             lambda: _spa_mode_conf(source_ip_mode="bogus"))
+
+# source_only：始终按真实源 IP 放行
+_nft_so = FakeNft()
+_w_so = _watcher({"source_ip_mode": "source_only"}, nft=_nft_so)
+_r_so = _w_so.handle_packet(_FAKE_IP_PK.encode("ascii"), "203.0.113.9")
+check("source_only：无视包内 1.2.3.4，按真实源 IP 203.0.113.9 放行",
+      _r_so.get("ok") is True and _r_so.get("ip") == "203.0.113.9",
+      "实际=%r" % _r_so.get("ip"))
+
+# strict_match：包内 IP 必须等于真实源 IP
+_nft_sm = FakeNft()
+_w_sm = _watcher({"source_ip_mode": "strict_match"}, nft=_nft_sm)
+_pk_sm_eq = spa_fwknop.build_spa_packet(
+    KEYS["key_b64"], KEYS["hmac_key_b64"], access="127.0.0.1,tcp/8443")
+_r_sm_eq = _w_sm.handle_packet(_pk_sm_eq.encode("ascii"), "127.0.0.1")
+check("strict_match：包内 IP 与真实源 IP 相同（127.0.0.1）放行",
+      _r_sm_eq.get("ok") is True and _r_sm_eq.get("ip") == "127.0.0.1",
+      str(_r_sm_eq)[:120])
+
+_nft_sm2 = FakeNft()
+_w_sm2 = _watcher({"source_ip_mode": "strict_match"}, nft=_nft_sm2)
+_pk_sm_other = spa_fwknop.build_spa_packet(
+    KEYS["key_b64"], KEYS["hmac_key_b64"], access="203.0.113.9,tcp/8443")
+_r_sm_other = _w_sm2.handle_packet(_pk_sm_other.encode("ascii"), "203.0.113.10")
+check("strict_match：包内 IP 与真实源 IP 不等直接丢弃",
+      _r_sm_other.get("ok") is False and not _nft_sm2.calls,
+      str(_r_sm_other.get("reason"))[:80])
+
+_nft_sm0 = FakeNft()
+_w_sm0 = _watcher({"source_ip_mode": "strict_match"}, nft=_nft_sm0)
+_r_sm0 = _w_sm0.handle_packet(_anyip.encode("ascii"), "203.0.113.9")
+check("strict_match：拒绝包内 0.0.0.0（不回落真实源 IP）",
+      _r_sm0.get("ok") is False and not _nft_sm0.calls,
+      str(_r_sm0.get("reason"))[:80])
+
+_nft_sme = FakeNft()
+_w_sme = _watcher({"source_ip_mode": "strict_match"}, nft=_nft_sme)
+_pk_sme = spa_fwknop.build_spa_packet(
+    KEYS["key_b64"], KEYS["hmac_key_b64"], access=",tcp/8443")
+_r_sme = _w_sme.handle_packet(_pk_sme.encode("ascii"), "203.0.113.9")
+check("strict_match：拒绝空包内 IP",
+      _r_sme.get("ok") is False and not _nft_sme.calls,
+      str(_r_sme.get("reason"))[:80])
+
+for _strict_bad in ("::", "224.0.0.1", "fe80::1", "240.0.0.1",
+                    "fe80::1%eth0"):
+    _nbs = FakeNft()
+    _wbs = _watcher({"source_ip_mode": "strict_match"}, nft=_nbs)
+    _pbs = spa_fwknop.build_spa_packet(
+        KEYS["key_b64"], KEYS["hmac_key_b64"],
+        access="%s,tcp/8443" % _strict_bad)
+    _rbs = _wbs.handle_packet(_pbs.encode("ascii"), _strict_bad)
+    check("M2：strict_match 拒绝危险/特殊地址 %r" % _strict_bad,
+          _rbs.get("ok") is False and not _nbs.calls,
+          str(_rbs.get("reason"))[:80])
+
+# packet_ip：按包内签名 IP 放行（允许代开门）
+_nft_pi = FakeNft()
+_w_pi = _watcher({"source_ip_mode": "packet_ip"}, nft=_nft_pi)
+_pk_pi = spa_fwknop.build_spa_packet(
+    KEYS["key_b64"], KEYS["hmac_key_b64"], access="203.0.113.5,tcp/8443")
+_r_pi = _w_pi.handle_packet(_pk_pi.encode("ascii"), "198.51.100.7")
+check("packet_ip：按包内签名 IP 203.0.113.5 放行（允许代开门）",
+      _r_pi.get("ok") is True and _r_pi.get("ip") == "203.0.113.5",
+      "实际=%r" % _r_pi.get("ip"))
+
+check("resolve_allowed_ip 旧 3 参数调用仍兼容",
+      spa_fwknop.resolve_allowed_ip("203.0.113.9", "1.2.3.4", True)
+      == "203.0.113.9"
+      and spa_fwknop.resolve_allowed_ip("203.0.113.9", "1.2.3.4", False)
+      == "1.2.3.4")
 
 # ══════════════════════════════════════════════════════════════════════
 sec("5. nft 放行命令 + 通知触发 + allow_ttl 封顶")
@@ -992,6 +1111,28 @@ check("M7：显式命令行使用 -A/-s/-D/-p/--rc-file",
 check("M7：客户端命令不再出现错误的 -m 1 / -u ghost / -f 用法",
       "-m 1" not in _cmd and "-u ghost" not in _cmd and " -f " not in _cmd)
 
+# 三档来源 IP 模式对应的 fwknoprc 与客户端命令
+_conf_strict = _spa_mode_conf(source_ip_mode="strict_match")
+_rc_strict = spa_fwknop.build_fwknoprc(_conf_strict, KEYS)
+_cmd_strict = spa_fwknop.build_client_command(_conf_strict)
+check("strict_match：fwknoprc 含 ALLOW_IP resolve",
+      "ALLOW_IP resolve" in _rc_strict)
+check("strict_match：客户端命令含 -R（自动解析公网 IP 签入包内）",
+      "fwknop -A tcp/8443 -R -D <服务器地址> -p 62201 "
+      "--rc-file ~/.fwknoprc" in _cmd_strict)
+
+_conf_packet = _spa_mode_conf(source_ip_mode="packet_ip")
+_rc_packet = spa_fwknop.build_fwknoprc(_conf_packet, KEYS)
+_cmd_packet = spa_fwknop.build_client_command(_conf_packet)
+check("packet_ip：fwknoprc 含 ALLOW_IP <放行IP> 占位符",
+      "ALLOW_IP <放行IP>" in _rc_packet)
+check("packet_ip：客户端命令含 -a <放行IP>",
+      "fwknop -A tcp/8443 -a <放行IP> -D <服务器地址> -p 62201 "
+      "--rc-file ~/.fwknoprc" in _cmd_packet)
+
+check("source_only：默认 conf 的客户端命令含 -s 且无 -R/-a",
+      "-s" in _cmd and " -R " not in _cmd and " -a " not in _cmd)
+
 # ══════════════════════════════════════════════════════════════════════
 sec("8. 面板 API、密钥回滚与前端静态安全")
 
@@ -1030,6 +1171,53 @@ check("SPA 配置已落盘 config.json",
       and _disk["spa"].get("enabled") is True
       and _disk["spa"].get("port") == 62201,
       "实际=%r" % (_disk.get("spa"),))
+
+# 面板 API：三档 source_ip_mode 与旧 use_source_ip 100% 兼容
+_r = client.post("/api/spa/config",
+                 json={"enabled": True, "port": 62201, "allow_ttl": 18000,
+                       "max_skew": 120, "source_ip_mode": "strict_match"},
+                 headers=LOOP_HDR, environ_base=LOOP_ENV)
+_d_strict = (_r.get_json() or {}).get("data") or {}
+check("POST /api/spa/config 支持 source_ip_mode=strict_match 并同步旧字段",
+      _r.status_code == 200
+      and _d_strict.get("source_ip_mode") == "strict_match"
+      and _d_strict.get("use_source_ip") is True
+      and "ALLOW_IP resolve" in str(_d_strict.get("fwknoprc", ""))
+      and "-R" in str(_d_strict.get("client_command", "")),
+      ("status=%s data=%r" % (_r.status_code, _d_strict))[:180])
+
+_r = client.post("/api/spa/config",
+                 json={"enabled": True, "port": 62201, "allow_ttl": 18000,
+                       "max_skew": 120, "use_source_ip": False},
+                 headers=LOOP_HDR, environ_base=LOOP_ENV)
+_d_packet = (_r.get_json() or {}).get("data") or {}
+check("POST /api/spa/config 旧 use_source_ip=false 映射 packet_ip",
+      _r.status_code == 200
+      and _d_packet.get("source_ip_mode") == "packet_ip"
+      and _d_packet.get("use_source_ip") is False
+      and "ALLOW_IP <放行IP>" in str(_d_packet.get("fwknoprc", ""))
+      and "-a <放行IP>" in str(_d_packet.get("client_command", "")),
+      ("status=%s data=%r" % (_r.status_code, _d_packet))[:180])
+
+_r = client.post("/api/spa/config",
+                 json={"enabled": True, "port": 62201, "allow_ttl": 18000,
+                       "max_skew": 120, "use_source_ip": True},
+                 headers=LOOP_HDR, environ_base=LOOP_ENV)
+_d_source = (_r.get_json() or {}).get("data") or {}
+check("POST /api/spa/config 旧 use_source_ip=true 映射 source_only",
+      _r.status_code == 200
+      and _d_source.get("source_ip_mode") == "source_only"
+      and _d_source.get("use_source_ip") is True
+      and "ALLOW_IP source" in str(_d_source.get("fwknoprc", ""))
+      and " -s " in str(_d_source.get("client_command", "")),
+      ("status=%s data=%r" % (_r.status_code, _d_source))[:180])
+
+_r = client.post("/api/spa/config",
+                 json={"enabled": True, "port": 62201, "allow_ttl": 18000,
+                       "max_skew": 120, "source_ip_mode": "bogus"},
+                 headers=LOOP_HDR, environ_base=LOOP_ENV)
+check("POST /api/spa/config 拒绝非法 source_ip_mode",
+      _r.status_code == 400, "status=%s" % _r.status_code)
 
 for _bad in ({"enabled": True, "port": 0},
              {"enabled": True, "port": 70000},
@@ -1205,7 +1393,8 @@ _cfg_r = {"enabled": True, "port": _port_r, "allow_ttl": 18000,
           "max_skew": 120, "use_source_ip": True}
 _wr2 = spa_fwknop.SpaWatcher(lambda: {"spa": _cfg_r},
                              nft_writer=FakeNft(), notify=FakeNotify(),
-                             secret_path=SPA_SECRET)
+                             secret_path=SPA_SECRET,
+                             replay_path=_fresh_replay_path("m5"))
 _wr2.start()
 _bound_r = False
 for _i in range(50):
@@ -1287,7 +1476,8 @@ _cfg = {"enabled": True, "port": _port, "allow_ttl": 18000,
 _nft8 = FakeNft()
 _notify8 = FakeNotify()
 _w8 = spa_fwknop.SpaWatcher(lambda: {"spa": _cfg}, nft_writer=_nft8,
-                             notify=_notify8, secret_path=SPA_SECRET)
+                             notify=_notify8, secret_path=SPA_SECRET,
+                             replay_path=_fresh_replay_path("udp"))
 _w8.start()
 _bound = False
 for _i in range(50):
@@ -1319,6 +1509,441 @@ else:
           and _notify8.calls[0].get("method") == "spa_fwknop",
           "notify=%s" % (_notify8.calls[:1],))
     _w8.stop()
+
+# ══════════════════════════════════════════════════════════════════════
+sec("10. 重放缓存持久化（/tmp，抗重启）")
+
+# 第 8 节 API 测试重新生成过密钥，这里恢复主测试密钥供后续持久化/互操作使用。
+spa_fwknop.save_spa_keys(KEYS["key_b64"], KEYS["hmac_key_b64"], SPA_SECRET)
+
+check("SPA_REPLAY_PATH 可由 NFTWEB_SPA_REPLAY_FILE 覆盖且在测试临时目录",
+      spa_fwknop.SPA_REPLAY_PATH == os.environ["NFTWEB_SPA_REPLAY_FILE"])
+
+_rp = _fresh_replay_path("persist")
+_pk_replay = spa_fwknop.build_spa_packet(
+    KEYS["key_b64"], KEYS["hmac_key_b64"], access="0.0.0.0,tcp/8443")
+_info_replay = spa_fwknop.decode_spa_packet(
+    _pk_replay, KEYS["key_b64"], KEYS["hmac_key_b64"])
+_nft_p1 = FakeNft()
+_w_p1 = _watcher(nft=_nft_p1, replay_path=_rp)
+_r_p1 = _w_p1.handle_packet(_pk_replay.encode("ascii"), "203.0.113.9")
+check("持久化：首个 watcher 放行并写盘",
+      _r_p1.get("ok") is True and os.path.isfile(_rp))
+check("持久化：写盘文件权限为 0600",
+      os.path.isfile(_rp) and (os.stat(_rp).st_mode & 0o777) == 0o600,
+      ("mode=%o" % (os.stat(_rp).st_mode & 0o777))
+      if os.path.isfile(_rp) else "missing")
+try:
+    with open(_rp, encoding="utf-8") as _f:
+        _disk_replay = json.load(_f)
+except Exception:
+    _disk_replay = {}
+check("持久化：文件同时含 hmac 与 digest 条目且存绝对 Unix 时间戳",
+      isinstance(_disk_replay, dict)
+      and _info_replay["hmac"] in _disk_replay
+      and _info_replay["digest"] in _disk_replay
+      and all(isinstance(v, (int, float))
+              and not isinstance(v, bool)
+              and v > time.time() for v in _disk_replay.values()),
+      str(_disk_replay)[:160])
+
+# 模拟服务重启：新建第二个 watcher 指向同一 persist_path
+_nft_p2 = FakeNft()
+_w_p2 = _watcher(nft=_nft_p2, replay_path=_rp)
+_orig_dec2 = spa_fwknop._openssl_decrypt
+_dec_calls2 = []
+
+
+def _counted_dec2(*a, **kw):
+    _dec_calls2.append(1)
+    return _orig_dec2(*a, **kw)
+
+
+spa_fwknop._openssl_decrypt = _counted_dec2
+try:
+    _r_p2 = _w_p2.handle_packet(_pk_replay.encode("ascii"), "203.0.113.9")
+finally:
+    spa_fwknop._openssl_decrypt = _orig_dec2
+check("持久化：重启后的新 SpaWatcher 重放旧包仍被拦截",
+      _r_p2.get("ok") is False and not _nft_p2.calls,
+      str(_r_p2.get("reason"))[:80])
+check("持久化：重启后重放拦截发生在 openssl 解密前（0 次调用）",
+      len(_dec_calls2) == 0, "openssl 调用 %d 次" % len(_dec_calls2))
+
+# 损坏文件安全忽略
+_rp_bad = _fresh_replay_path("corrupt")
+with open(_rp_bad, "w", encoding="utf-8") as _f:
+    _f.write("{not valid json!!")
+try:
+    _w_badrp = _watcher(replay_path=_rp_bad)
+    _pk_badrp = spa_fwknop.build_spa_packet(
+        KEYS["key_b64"], KEYS["hmac_key_b64"], access="0.0.0.0,tcp/8443")
+    _r_badrp = _w_badrp.handle_packet(_pk_badrp.encode("ascii"), "203.0.113.9")
+    _badrp_ok = _r_badrp.get("ok") is True
+except Exception as _e:
+    _badrp_ok = False
+    _r_badrp = "%s: %s" % (type(_e).__name__, _e)
+check("持久化：损坏 JSON 文件安全忽略且不影响正常放行",
+      _badrp_ok, str(_r_badrp)[:120])
+
+# 顶层非对象同样安全忽略
+_rp_bad2 = _fresh_replay_path("corrupt2")
+with open(_rp_bad2, "w", encoding="utf-8") as _f:
+    _f.write("[1, 2, 3]")
+try:
+    _rc_bad2 = spa_fwknop.ReplayCache(persist_path=_rp_bad2)
+    _bad2_ok = _rc_bad2.has("x") is False
+except Exception:
+    _bad2_ok = False
+check("持久化：顶层非 JSON 对象安全忽略", _bad2_ok)
+
+# 过期条目不加载
+_rp_exp = _fresh_replay_path("expired")
+with open(_rp_exp, "w", encoding="utf-8") as _f:
+    json.dump({"expired-key": time.time() - 30,
+               "fresh-key": time.time() + 60}, _f)
+_rc_exp = spa_fwknop.ReplayCache(persist_path=_rp_exp)
+check("持久化：启动只加载未过期条目（过期条目被淘汰）",
+      _rc_exp.has("expired-key") is False
+      and _rc_exp.has("fresh-key") is True)
+
+# 写盘失败兜底不影响放行
+_w_failrp = _watcher(replay_path=APP_TD)  # 目录路径写盘必然失败
+_pk_failrp = spa_fwknop.build_spa_packet(
+    KEYS["key_b64"], KEYS["hmac_key_b64"], access="0.0.0.0,tcp/8443")
+_r_failrp = _w_failrp.handle_packet(_pk_failrp.encode("ascii"), "203.0.113.9")
+check("持久化：写盘失败被吞掉，不影响 SPA 正常放行",
+      _r_failrp.get("ok") is True
+      and isinstance(_r_failrp.get("ip"), str),
+      str(_r_failrp)[:120])
+
+# ══════════════════════════════════════════════════════════════════════
+sec("11. 官方 fwknop CLI 真实互操作与离线真实向量")
+
+# 从官方 fwknop client 2.6.11（libfko 3.0.0）真实抓包得到的固定向量。
+# 线上格式与我们的 build_spa_packet/decode_spa_packet 完全一致；
+# 即使测试机没有 fwknop 二进制，也能离线验证真实字节流兼容性。
+_FWK_KEYS = {
+    "key_b64": "5i83u/Rg1/4BuAryPrpzgerLovQC3FLmxgn8ObbHgIs=",
+    "hmac_key_b64": "gJ2BO1FhmIyj0/QCrNJi+XMLbHO6DaG0TccNz/8HBpPLhAVWterN+kIgt/Sgc4sKoigYt6237v0U+o1qCkmazQ==",
+}
+_FWK_TS = 1797317058
+_FWK_VEC_SOURCE = (
+    "+dUovAKlv/3Ap1wRmMX/NNNUXe3n6FPkRA3WWXpTuPKmWtJt60Rl7XorJbP6tnMQIH36"
+    "eopemECTGerJSN1SIJmimUYjSYObPODdsfIiMcuQdr0rLctDZc7f4CoAKv4PGJrshPxPT"
+    "L/MesacyuVdF+JEcPoL/9IjU+QUMV6M6fjsAHpMQU+4ZVqmY+NcF7wIreFwOhWo0SrM")
+_FWK_VEC_STRICT = (
+    "+HPCWp9vPPKkH0W5YztIzO4cci2swBNQsO1iBFmxnt9+v5mSSW3V+QgAFnITpmN3uyNJ4"
+    "shHCNjtWCxlqjHdtmjcdI83zy4J/+PG2YoWAxs0xufyY9bJRYbLJAITuFTWJANnd6li7m"
+    "Q/KZFNnBz1AIxWnGOSjl5TlTWjSinn4IuIVINkqq++P1AOK2SGbRkzlERm/f8nuWf2znH"
+    "7K+rkClD0yrpFBpAhY")
+_FWK_VEC_PACKET = (
+    "+4taRtAVdHNf7EG1oJ7DcN9ELYNwk1TEYQw1+9Xlk7+Mb+9P0lBUFcCQrPx1DSgo6p7l"
+    "9I6Uehw6ah9Q8v7x7jF+M7u+yjE6RpUuVhIv1reeR36Hl010NIfASuuSwbobQxzZmFjyAn"
+    "xGw+eqs+gqsgpO6FE5/Ipk+4Gz+Dl1lkTBIRVzFE88LNsjtxng9Dd7xJk7bnJ7RP57bKDh"
+    "EEm5vSe721xXpqhwo")
+
+_vsrc = spa_fwknop.decode_spa_packet(
+    _FWK_VEC_SOURCE, _FWK_KEYS["key_b64"], _FWK_KEYS["hmac_key_b64"],
+    now=_FWK_TS)
+check("离线真实向量：source_only 包可解（version=3.0.0, access=0.0.0.0）",
+      _vsrc["access_ip"] == "0.0.0.0"
+      and _vsrc["access_service"] == "tcp/8443"
+      and _vsrc["version"] == "3.0.0" and _vsrc["msg_type"] == "1",
+      str(_vsrc)[:160])
+check("离线真实向量：source_only 按真实源 IP 放行",
+      spa_fwknop.resolve_allowed_ip(
+          "203.0.113.9", _vsrc["access_ip"],
+          source_ip_mode="source_only") == "203.0.113.9")
+
+_vstrict = spa_fwknop.decode_spa_packet(
+    _FWK_VEC_STRICT, _FWK_KEYS["key_b64"], _FWK_KEYS["hmac_key_b64"],
+    now=_FWK_TS)
+check("离线真实向量：strict 包 access_ip=127.0.0.1 且与源 IP 相等放行",
+      _vstrict["access_ip"] == "127.0.0.1"
+      and spa_fwknop.resolve_allowed_ip(
+          "127.0.0.1", _vstrict["access_ip"],
+          source_ip_mode="strict_match") == "127.0.0.1")
+_must_reject(
+    "离线真实向量：strict_match 拒绝包内 127.0.0.1 与真实源 203.0.113.9 不等",
+    lambda: spa_fwknop.resolve_allowed_ip(
+        "203.0.113.9", "127.0.0.1", source_ip_mode="strict_match"))
+
+_vpacket = spa_fwknop.decode_spa_packet(
+    _FWK_VEC_PACKET, _FWK_KEYS["key_b64"], _FWK_KEYS["hmac_key_b64"],
+    now=_FWK_TS)
+check("离线真实向量：packet_ip 包 access_ip=203.0.113.5 且允许代开门",
+      _vpacket["access_ip"] == "203.0.113.5"
+      and spa_fwknop.resolve_allowed_ip(
+          "127.0.0.1", _vpacket["access_ip"],
+          source_ip_mode="packet_ip") == "203.0.113.5")
+_must_reject(
+    "离线真实向量：strict_match 拒绝包内 203.0.113.5 与源 127.0.0.1 不等",
+    lambda: spa_fwknop.resolve_allowed_ip(
+        "127.0.0.1", "203.0.113.5", source_ip_mode="strict_match"))
+
+
+def _detect_fwknop_bin():
+    cands = []
+    env_bin = os.environ.get("FWKNOP_BIN")
+    if env_bin:
+        cands.append(env_bin)
+    cands.append("/home/kirito/.orca/bots/bot/tmp/fwknopdl/root/usr/bin/fwknop")
+    which = shutil.which("fwknop")
+    if which:
+        cands.append(which)
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
+_FWKNOP_BIN = _detect_fwknop_bin()
+
+
+def _fwknop_env(home_dir):
+    env = dict(os.environ)
+    lib_dir = os.environ.get("FWKNOP_LIB_DIR")
+    if not lib_dir and _FWKNOP_BIN:
+        cand = os.path.normpath(os.path.join(
+            os.path.dirname(_FWKNOP_BIN), "..", "lib", "x86_64-linux-gnu"))
+        if os.path.isdir(cand):
+            lib_dir = cand
+    if lib_dir:
+        old = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = lib_dir + ((":" + old) if old else "")
+    os.makedirs(home_dir, exist_ok=True)
+    env["HOME"] = home_dir
+    return env
+
+
+def _wait_until(fn, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if fn():
+                return True
+        except Exception:
+            pass
+        time.sleep(0.05)
+    return False
+
+
+def _write_live_fwknoprc(path, conf, keys, allow_fill=None):
+    txt = spa_fwknop.build_fwknoprc(conf, keys)
+    txt = txt.replace("<服务器地址>", "127.0.0.1")
+    if allow_fill is not None:
+        txt = txt.replace("<放行IP>", allow_fill)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(txt + "\n")
+    os.chmod(path, 0o600)
+
+
+def _start_real_watcher(cfg_extra, nft, secret, replay_path,
+                        seen=None, results=None):
+    for _attempt in range(5):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        finally:
+            probe.close()
+        conf = {"enabled": True, "port": port, "allow_ttl": 18000,
+                "max_skew": 120, "use_source_ip": True}
+        conf.update(cfg_extra)
+        w = spa_fwknop.SpaWatcher(
+            lambda: {"spa": dict(conf)}, nft_writer=nft,
+            notify=FakeNotify(), secret_path=secret,
+            replay_path=replay_path)
+        orig_handle = w.handle_packet
+
+        def _wrapped(data, src, _orig=orig_handle, _seen=seen,
+                     _results=results):
+            if _seen is not None:
+                _seen.append((bytes(data), src))
+            res = _orig(data, src)
+            if _results is not None:
+                _results.append(res)
+            return res
+
+        w.handle_packet = _wrapped
+        w.start()
+        if _wait_until(lambda: w.status().get("bound"), 5.0):
+            return w, port
+        w.stop()
+    return None, None
+
+
+if not _FWKNOP_BIN:
+    skip("官方 fwknop CLI 真实互操作（4 项）",
+         "未找到 fwknop 二进制，已用真实抓包向量离线验证")
+else:
+    _fwk_env = _fwknop_env(os.path.join(APP_TD, "fwk-home"))
+    try:
+        _fwk_ver = subprocess.run([_FWKNOP_BIN, "--version"],
+                                 capture_output=True, text=True,
+                                 timeout=10, env=_fwk_env)
+        _fwk_ver_txt = ((_fwk_ver.stdout or "")
+                        + (_fwk_ver.stderr or "")).strip()
+    except Exception as _e:
+        _fwk_ver = None
+        _fwk_ver_txt = "%s: %s" % (type(_e).__name__, _e)
+    if _fwk_ver is None or _fwk_ver.returncode != 0:
+        skip("官方 fwknop CLI 真实互操作（4 项）",
+             "fwknop 无法运行: %s" % _fwk_ver_txt[:120])
+    else:
+        check("官方 fwknop 二进制可运行并输出版本",
+              "fwknop client" in _fwk_ver_txt,
+              _fwk_ver_txt.replace("\n", " ")[:120])
+
+        # 测试 1：source_only，-s 发包，服务端按真实源 IP 127.0.0.1 放行
+        _live1_rp = _fresh_replay_path("live1")
+        _seen1 = []
+        _res1 = []
+        _nft1l = FakeNft()
+        _wl1, _port1 = _start_real_watcher(
+            {}, _nft1l, SPA_SECRET, _live1_rp,
+            seen=_seen1, results=_res1)
+        if _wl1 is None:
+            skip("真实 fwknop 测试 1", "本地 UDP watcher 绑定失败")
+        else:
+            _rc1 = os.path.join(APP_TD, "live-source.rc")
+            _write_live_fwknoprc(
+                _rc1, {"port": _port1, "source_ip_mode": "source_only"}, KEYS)
+            _p1 = subprocess.run(
+                [_FWKNOP_BIN, "-A", "tcp/8443", "-s", "-D", "127.0.0.1",
+                 "-p", str(_port1), "--rc-file", _rc1],
+                capture_output=True, text=True, timeout=20, env=_fwk_env)
+            _got1 = _wait_until(lambda: bool(_res1), 5.0)
+            _wl1.stop()
+            check("真实 fwknop 测试 1：source_only 真实 UDP 发包放行 127.0.0.1",
+                  _p1.returncode == 0 and _got1
+                  and _res1[0].get("ok") is True
+                  and _res1[0].get("ip") == "127.0.0.1"
+                  and _nft1l.calls
+                  and "127.0.0.1" in _nft1l.calls[0],
+                  "rc=%s res=%s stderr=%s" % (
+                      _p1.returncode, _res1[:1],
+                      (_p1.stderr or "").strip()[:120]))
+
+        # 测试 2：strict_match，包内 127.0.0.1 与源 127.0.0.1 双向绑定放行
+        _live2_rp = _fresh_replay_path("live2")
+        _res2 = []
+        _nft2l = FakeNft()
+        _wl2, _port2 = _start_real_watcher(
+            {"source_ip_mode": "strict_match"}, _nft2l, SPA_SECRET,
+            _live2_rp, results=_res2)
+        if _wl2 is None:
+            skip("真实 fwknop 测试 2", "本地 UDP watcher 绑定失败")
+        else:
+            _rc2 = os.path.join(APP_TD, "live-strict.rc")
+            _write_live_fwknoprc(
+                _rc2, {"port": _port2, "source_ip_mode": "strict_match"}, KEYS)
+            _p2 = subprocess.run(
+                [_FWKNOP_BIN, "-A", "tcp/8443", "-a", "127.0.0.1",
+                 "-D", "127.0.0.1", "-p", str(_port2), "--rc-file", _rc2],
+                capture_output=True, text=True, timeout=20, env=_fwk_env)
+            _got2 = _wait_until(lambda: bool(_res2), 5.0)
+            _wl2.stop()
+            check("真实 fwknop 测试 2：strict_match 包内 127.0.0.1 与源相等放行",
+                  _p2.returncode == 0 and _got2
+                  and _res2[0].get("ok") is True
+                  and _res2[0].get("ip") == "127.0.0.1"
+                  and _nft2l.calls
+                  and "127.0.0.1" in _nft2l.calls[0],
+                  "rc=%s res=%s stderr=%s" % (
+                      _p2.returncode, _res2[:1],
+                      (_p2.stderr or "").strip()[:120]))
+
+        # 测试 3a：strict_match 下包内 203.0.113.5 != 源 127.0.0.1 -> 拒绝
+        _live3s_rp = _fresh_replay_path("live3s")
+        _res3s = []
+        _nft3s = FakeNft()
+        _wl3s, _port3s = _start_real_watcher(
+            {"source_ip_mode": "strict_match"}, _nft3s, SPA_SECRET,
+            _live3s_rp, results=_res3s)
+        if _wl3s is None:
+            skip("真实 fwknop 测试 3a", "本地 UDP watcher 绑定失败")
+        else:
+            _rc3s = os.path.join(APP_TD, "live-strict-mismatch.rc")
+            _write_live_fwknoprc(
+                _rc3s, {"port": _port3s, "source_ip_mode": "strict_match"},
+                KEYS)
+            _p3s = subprocess.run(
+                [_FWKNOP_BIN, "-A", "tcp/8443", "-a", "203.0.113.5",
+                 "-D", "127.0.0.1", "-p", str(_port3s), "--rc-file", _rc3s],
+                capture_output=True, text=True, timeout=20, env=_fwk_env)
+            _got3s = _wait_until(lambda: bool(_res3s), 5.0)
+            _wl3s.stop()
+            check("真实 fwknop 测试 3a：strict_match 拒绝包内 203.0.113.5",
+                  _p3s.returncode == 0 and _got3s
+                  and _res3s[0].get("ok") is False and not _nft3s.calls,
+                  "rc=%s res=%s" % (_p3s.returncode, _res3s[:1]))
+
+        # 测试 3b：packet_ip 下同一包放行包内 203.0.113.5
+        _live3p_rp = _fresh_replay_path("live3p")
+        _res3p = []
+        _nft3p = FakeNft()
+        _wl3p, _port3p = _start_real_watcher(
+            {"source_ip_mode": "packet_ip"}, _nft3p, SPA_SECRET,
+            _live3p_rp, results=_res3p)
+        if _wl3p is None:
+            skip("真实 fwknop 测试 3b", "本地 UDP watcher 绑定失败")
+        else:
+            _rc3p = os.path.join(APP_TD, "live-packet.rc")
+            _write_live_fwknoprc(
+                _rc3p, {"port": _port3p, "source_ip_mode": "packet_ip"},
+                KEYS, allow_fill="203.0.113.5")
+            _p3p = subprocess.run(
+                [_FWKNOP_BIN, "-A", "tcp/8443", "-a", "203.0.113.5",
+                 "-D", "127.0.0.1", "-p", str(_port3p), "--rc-file", _rc3p],
+                capture_output=True, text=True, timeout=20, env=_fwk_env)
+            _got3p = _wait_until(lambda: bool(_res3p), 5.0)
+            _wl3p.stop()
+            check("真实 fwknop 测试 3b：packet_ip 放行包内 203.0.113.5",
+                  _p3p.returncode == 0 and _got3p
+                  and _res3p[0].get("ok") is True
+                  and _res3p[0].get("ip") == "203.0.113.5"
+                  and _nft3p.calls
+                  and "203.0.113.5" in _nft3p.calls[0],
+                  "rc=%s res=%s" % (_p3p.returncode, _res3p[:1]))
+
+        # 测试 4：重启后重放官方真实原始 UDP 字节流 -> 持久化 ReplayCache 拦截
+        if not _seen1 or not os.path.isfile(_live1_rp):
+            skip("真实 fwknop 测试 4", "测试 1 未捕获到原始包或未写盘")
+        else:
+            _res4 = []
+            _nft4l = FakeNft()
+            _wl4, _port4 = _start_real_watcher(
+                {}, _nft4l, SPA_SECRET, _live1_rp, results=_res4)
+            if _wl4 is None:
+                skip("真实 fwknop 测试 4", "本地 UDP watcher 绑定失败")
+            else:
+                _dec4 = []
+                _orig_dec4 = spa_fwknop._openssl_decrypt
+
+                def _counted_dec4(*a, **kw):
+                    _dec4.append(1)
+                    return _orig_dec4(*a, **kw)
+
+                spa_fwknop._openssl_decrypt = _counted_dec4
+                try:
+                    _sk4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    try:
+                        _sk4.sendto(_seen1[0][0], ("127.0.0.1", _port4))
+                    finally:
+                        _sk4.close()
+                    _got4 = _wait_until(lambda: bool(_res4), 5.0)
+                finally:
+                    spa_fwknop._openssl_decrypt = _orig_dec4
+                _wl4.stop()
+                check("真实 fwknop 测试 4：重启后重放官方原始 UDP 包被拦截",
+                      _got4 and _res4[0].get("ok") is False
+                      and not _nft4l.calls
+                      and "重放" in str(_res4[0].get("reason", "")),
+                      str(_res4[:1])[:160])
+                check("真实 fwknop 测试 4：重启后重放拦截不调用 openssl",
+                      len(_dec4) == 0, "openssl 调用 %d 次" % len(_dec4))
 
 print()
 print("=" * 60)

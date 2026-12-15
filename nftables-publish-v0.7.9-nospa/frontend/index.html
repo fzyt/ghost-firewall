@@ -1191,17 +1191,17 @@
             </div>
           </div>
 
-          <div class="flex items-center justify-between">
-            <div>
-              <label class="text-sm font-medium">强制按真实源 IP 放行</label>
-              <p class="text-xs text-gray-500">开启后忽略包里写的地址，只放行 UDP 真实来源 IP（防代开门）。关闭则允许包内指定合法 IP。</p>
-            </div>
-            <button type="button" @click="spa.use_source_ip = !spa.use_source_ip"
-              :class="spa.use_source_ip ? 'bg-black' : 'bg-gray-300'"
-              class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
-              <span :class="spa.use_source_ip ? 'translate-x-5' : 'translate-x-0.5'"
-                class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
-            </button>
+          <div>
+            <label class="block text-sm font-medium mb-1">来源 IP 策略</label>
+            <select x-model="spa.source_ip_mode"
+              class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              <option value="source_only">仅按真实源 IP（默认，兼容旧开启）</option>
+              <option value="strict_match">严格匹配（包内 IP 必须等于真实源 IP）</option>
+              <option value="packet_ip">按包内签名 IP 放行（允许代开门）</option>
+            </select>
+            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'source_only'">忽略包里写的地址，始终按 UDP 真实来源 IP 放行（兼容旧 use_source_ip=true）。</p>
+            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'strict_match'">拒绝 0.0.0.0 / 空 IP，要求包内签名 IP 与服务端看到的真实源 IP 完全一致，可防主动中间人截包抢跑（客户端需把真实公网 IP 签入包内，如 fwknop -R）。</p>
+            <p class="text-xs text-gray-500 mt-1" x-show="spa.source_ip_mode === 'packet_ip'">按包内签名 IP 放行，允许代他人开门；拒绝 0.0.0.0 及危险/特殊地址（兼容旧 use_source_ip=false）。</p>
           </div>
 
           <div class="bg-white border rounded p-3 space-y-1 text-xs text-gray-600">

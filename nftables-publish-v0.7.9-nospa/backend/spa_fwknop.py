@@ -42,12 +42,19 @@
   · 重放防护分两级：验签后、openssl 解密前按 mac_b64 查只读缓存；
     解密并校验摘要后再按明文摘要查重；只有 nft 放行成功后才把两者
     同时记入缓存（nft 瞬时失败不会提前封死重试）。
-  · 默认强制按 UDP **真实源 IP** 放行（use_source_ip=True）；
-    关闭时也拒绝未指定/回环/组播/链路本地/保留地址与 % 作用域字符。
+  · 三档来源 IP 策略（source_ip_mode）：
+      source_only  默认，按 UDP 真实源 IP 放行，允许包内 0.0.0.0；
+      strict_match 拒绝 0.0.0.0/空 IP，要求包内 IP 与真实源 IP 完全一致
+                   （防主动中间人截包抢跑），拒绝危险/特殊地址；
+      packet_ip    按包内签名 IP 放行（允许代开门），拒绝 0.0.0.0 及
+                   未指定/回环/组播/链路本地/保留地址与 % 作用域字符。
+    旧配置 use_source_ip=True 映射 source_only、False 映射 packet_ip。
   · 密钥文件同目录临时文件 + fsync + 0600 + os.replace 原子替换；
     按 (mtime_ns, size) 缓存密钥读取，解析失败保留上次有效快照并告警。
   · 密钥与 HMAC 密钥隔离在 0600 文件里，API 只回显「是否已设置」。
-  · 内存防重放缓存：TTL ≥ max_skew*2+60，上限 10000 条自动清理。
+  · 重放缓存：TTL ≥ max_skew*2+60，上限 10000 条自动清理；
+    持久化到 SPA_REPLAY_PATH（默认 /tmp，tmpfs），存绝对 Unix 时间戳，
+    启动加载未过期条目、原子写盘 0600、损坏文件安全忽略，抗服务重启。
 """
 import base64
 import binascii
@@ -72,14 +79,21 @@ import platform_mode
 SPA_SECRET_PATH = os.environ.get(
     'NFTWEB_SPA_SECRET_FILE', '/etc/nftables/spa-secret'
 )
+# 重放缓存持久化到 tmpfs（默认 /tmp），抗面板重启且不磨损 OpenWrt flash。
+SPA_REPLAY_PATH = os.environ.get(
+    'NFTWEB_SPA_REPLAY_FILE', '/tmp/nftables-spa-replay.json'
+)
 
 DEFAULT_SPA_CONFIG = {
     'enabled': False,
     'port': 62201,
     'allow_ttl': 18000,
     'max_skew': 120,
+    'source_ip_mode': 'source_only',
+    # 保留旧字段供既有 API/测试消费，等于 (source_ip_mode != 'packet_ip')。
     'use_source_ip': True,
 }
+SOURCE_IP_MODES = ('source_only', 'strict_match', 'packet_ip')
 
 SPA_PORT_MIN, SPA_PORT_MAX = 1, 65535
 SPA_TTL_MIN, SPA_TTL_MAX = 60, 604800
@@ -455,17 +469,57 @@ def _validate_source_ip(source_ip):
     return ip
 
 
-def resolve_allowed_ip(source_ip, access_ip, use_source_ip):
-    """决定放行哪个 IP。
+def _resolve_source_ip_mode(use_source_ip=None, source_ip_mode=None):
+    """归一来源 IP 策略：source_ip_mode 优先，否则按旧 use_source_ip 映射。"""
+    if source_ip_mode is not None:
+        mode = str(source_ip_mode).strip()
+        if mode not in SOURCE_IP_MODES:
+            raise SpaError('source_ip_mode 非法: %r' % source_ip_mode)
+        return mode
+    if use_source_ip is None:
+        return DEFAULT_SPA_CONFIG['source_ip_mode']
+    return 'source_only' if use_source_ip else 'packet_ip'
 
-    use_source_ip=True（默认）：**强制**用 UDP 真实源 IP，
-    包里写的 IP 一律不认 —— 否则拿到密钥的人可以替别人开门。
-    use_source_ip=False：包里写了合法且非 0.0.0.0 的 IP 就用它的，
-    否则仍回落到真实源 IP；但严格拒绝未指定/回环/组播/链路本地/
-    保留地址以及带 % 作用域后缀的输入（含 ::）。
+
+def resolve_allowed_ip(source_ip, access_ip, use_source_ip=None,
+                       source_ip_mode=None):
+    """决定放行哪个 IP（三档 source_ip_mode，兼容旧 use_source_ip）。
+
+    source_only  ：**强制**用 UDP 真实源 IP，包里写的 IP 一律不认。
+    strict_match ：包内 IP 必须是合法非 0.0.0.0 地址，且与真实源 IP 完全
+                   相等（防止中间人截包后换源抢跑），危险/特殊地址拒绝。
+    packet_ip    ：用包内签名 IP（允许代开门）；拒绝 0.0.0.0 及未指定/
+                   回环/组播/链路本地/保留地址与 % 作用域后缀。
     非法输入抛 SpaError，由调用方静默丢弃。
     """
-    if not use_source_ip:
+    mode = _resolve_source_ip_mode(use_source_ip, source_ip_mode)
+    if mode == 'source_only':
+        return _validate_source_ip(source_ip)
+    if mode == 'strict_match':
+        cand = str(access_ip or '').strip()
+        if not cand or cand == '0.0.0.0':
+            raise SpaError('strict_match 拒绝空 IP / 0.0.0.0')
+        if '%' in cand:
+            raise SpaError('包内 IP 不允许作用域后缀')
+        try:
+            caddr = ipaddress.ip_address(cand)
+        except ValueError:
+            raise SpaError('包内 IP 非法: %r' % cand)
+        if (caddr.is_unspecified or caddr.is_multicast
+                or caddr.is_link_local or caddr.is_reserved):
+            raise SpaError('包内 IP 属于禁止放行地址: %r' % cand)
+        src = _validate_source_ip(source_ip)
+        try:
+            saddr = ipaddress.ip_address(src)
+        except ValueError:
+            raise SpaError('来源 IP 非法: %r' % source_ip)
+        if (saddr.is_link_local or saddr.is_reserved
+                or saddr.is_unspecified or saddr.is_multicast):
+            raise SpaError('来源 IP 属于禁止放行地址: %r' % src)
+        if saddr != caddr:
+            raise SpaError('strict_match 包内 IP 与真实源 IP 不一致')
+        return src
+    if mode == 'packet_ip':
         cand = str(access_ip or '').strip()
         if cand and cand != '0.0.0.0':
             if '%' in cand:
@@ -478,7 +532,8 @@ def resolve_allowed_ip(source_ip, access_ip, use_source_ip):
                     or addr.is_link_local or addr.is_reserved):
                 raise SpaError('包内 IP 属于禁止放行地址: %r' % cand)
             return cand
-    return _validate_source_ip(source_ip)
+        raise SpaError('packet_ip 拒绝空 IP / 0.0.0.0')
+    raise SpaError('source_ip_mode 非法: %r' % mode)
 
 
 # ── 密钥文件（0600，隔离在 config.json 之外）──────────────────────────
@@ -696,8 +751,24 @@ def validate_spa_config(raw, main_config=None):
                                 'allow_ttl', SPA_TTL_MIN, SPA_TTL_MAX)
     conf['max_skew'] = _as_int(raw.get('max_skew', conf['max_skew']),
                                'max_skew', SPA_SKEW_MIN, SPA_SKEW_MAX)
-    conf['use_source_ip'] = _as_bool(raw.get('use_source_ip'),
-                                      conf['use_source_ip'])
+    raw_mode = raw.get('source_ip_mode')
+    if raw_mode is None:
+        if raw.get('use_source_ip') is None:
+            mode = conf['source_ip_mode']
+        else:
+            mode = ('source_only'
+                    if _as_bool(raw.get('use_source_ip'), True)
+                    else 'packet_ip')
+    else:
+        mode = str(raw_mode).strip()
+        if mode not in SOURCE_IP_MODES:
+            raise SpaError('source_ip_mode 必须是 %s 之一: %r'
+                           % ('/'.join(SOURCE_IP_MODES), raw_mode))
+        if raw.get('use_source_ip') is not None:
+            # 同时传入旧字段时仍校验其合法性，但以 source_ip_mode 为准。
+            _as_bool(raw.get('use_source_ip'), mode != 'packet_ip')
+    conf['source_ip_mode'] = mode
+    conf['use_source_ip'] = (mode != 'packet_ip')
     return conf
 
 
@@ -729,13 +800,24 @@ def spa_port_str(raw):
 def build_client_command(conf):
     """给用户复制用的 fwknop 客户端命令模板（不含密钥明文）。
 
-    使用上游 fwknop 真实参数：-n 指定 rc stanza，-A 协议/端口，-s 使用
-    HMAC，-D 目标服务器，-p 目标端口，--rc-file 指定 rc 文件。
+    使用上游 fwknop 真实参数：-n 指定 rc stanza，-A 协议/端口，
+    -D 目标服务器，-p 目标端口，--rc-file 指定 rc 文件。
+    来源 IP 参数随 source_ip_mode 变化：source_only 用 -s（包内 0.0.0.0，
+    服务端按真实源 IP 放行）、strict_match 用 -R（自动解析公网 IP 签入包内）、
+    packet_ip 用 -a <放行IP>（显式指定包内放行地址）。
     """
     port = int(conf.get('port', DEFAULT_SPA_CONFIG['port']))
+    mode = _resolve_source_ip_mode(conf.get('use_source_ip'),
+                                   conf.get('source_ip_mode'))
+    if mode == 'strict_match':
+        mode_args = '-R'
+    elif mode == 'packet_ip':
+        mode_args = '-a <放行IP>'
+    else:
+        mode_args = '-s'
     return ('fwknop -n default --rc-file ~/.fwknoprc\n'
-            'fwknop -A %s -s -D <服务器地址> -p %d --rc-file ~/.fwknoprc'
-            % (DEFAULT_ACCESS_SERVICE, port))
+            'fwknop -A %s %s -D <服务器地址> -p %d --rc-file ~/.fwknoprc'
+            % (DEFAULT_ACCESS_SERVICE, mode_args, port))
 
 
 def build_fwknoprc(conf, keys=None):
@@ -747,12 +829,20 @@ def build_fwknoprc(conf, keys=None):
     """
     port = int(conf.get('port', DEFAULT_SPA_CONFIG['port']))
     server = str(conf.get('server') or '').strip() or '<服务器地址>'
+    mode = _resolve_source_ip_mode(conf.get('use_source_ip'),
+                                   conf.get('source_ip_mode'))
+    if mode == 'strict_match':
+        allow_ip = 'resolve'
+    elif mode == 'packet_ip':
+        allow_ip = '<放行IP>'
+    else:
+        allow_ip = 'source'
     lines = [
         '[default]',
         'SPA_SERVER %s' % server,
         'SPA_SERVER_PORT %d' % port,
         'ACCESS %s' % DEFAULT_ACCESS_SERVICE,
-        'ALLOW_IP source',
+        'ALLOW_IP %s' % allow_ip,
     ]
     if keys and keys.get('key_b64') and keys.get('hmac_key_b64'):
         lines.append('KEY_BASE64 %s' % keys['key_b64'])
@@ -771,33 +861,131 @@ def build_fwknoprc(conf, keys=None):
 # ── 防重放缓存 ────────────────────────────────────────────────────────
 
 
-class ReplayCache:
-    """内存重放缓存（TTL 到期自动失效，条目数超上限自动清理）。"""
+_REPLAY_IO_LOCK = threading.Lock()
 
-    def __init__(self, max_entries=_REPLAY_MAX_ENTRIES):
+
+class ReplayCache:
+    """重放缓存（绝对 Unix 时间戳，可选持久化到 tmpfs JSON）。
+
+    持久化存 time.time() 绝对时间戳而不是 monotonic()：进程重启后单调
+    时钟基准不可比，绝对时间戳才能让重启前后的条目继续生效。
+    写盘失败静默兜底，绝不影响放行主流程。
+    """
+
+    def __init__(self, max_entries=_REPLAY_MAX_ENTRIES, persist_path=None):
         self._lock = threading.Lock()
         self._items = {}
         self._max = int(max_entries)
+        self._persist_path = persist_path or None
+        if self._persist_path:
+            self._load()
+
+    def _load(self):
+        try:
+            with open(self._persist_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        now = time.time()
+        loaded = {}
+        for key, exp in data.items():
+            if not isinstance(key, str):
+                continue
+            if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+                continue
+            exp = float(exp)
+            if exp > now:
+                loaded[key] = exp
+        if not loaded:
+            return
+        with self._lock:
+            for key, exp in loaded.items():
+                if exp > self._items.get(key, 0):
+                    self._items[key] = exp
+            self._prune_locked(now)
+
+    def _prune_locked(self, now):
+        if len(self._items) > self._max:
+            self._items = {k: v for k, v in self._items.items()
+                           if v > now}
+            if len(self._items) > self._max:
+                for k in sorted(self._items, key=self._items.get)[
+                        :len(self._items) - self._max]:
+                    self._items.pop(k, None)
+
+    def _persist(self, snapshot):
+        path = self._persist_path
+        if not path:
+            return
+        try:
+            now = time.time()
+            with _REPLAY_IO_LOCK:
+                merged = {}
+                try:
+                    with open(path, 'r', encoding='utf-8') as f:
+                        disk = json.load(f)
+                    if isinstance(disk, dict):
+                        for key, exp in disk.items():
+                            if not isinstance(key, str):
+                                continue
+                            if (isinstance(exp, bool)
+                                    or not isinstance(exp, (int, float))):
+                                continue
+                            exp = float(exp)
+                            if exp > now:
+                                merged[key] = exp
+                except (OSError, ValueError):
+                    pass
+                for key, exp in snapshot.items():
+                    if exp > now:
+                        merged[key] = exp
+                parent = os.path.dirname(path) or '.'
+                if parent and not os.path.isdir(parent):
+                    os.makedirs(parent, exist_ok=True)
+                fd, tmp_file = tempfile.mkstemp(prefix='.spa-replay-',
+                                                dir=parent)
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                        fd = None
+                        json.dump(merged, f)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.chmod(tmp_file, 0o600)
+                    os.replace(tmp_file, path)
+                    tmp_file = None
+                finally:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    if tmp_file is not None:
+                        try:
+                            os.unlink(tmp_file)
+                        except OSError:
+                            pass
+        except Exception:
+            # 写盘失败（只读文件系统/磁盘满等）不影响放行主流程。
+            pass
 
     def has(self, key):
         """只读查重：key 在有效期内返回 True，不写入任何状态。"""
-        now = time.monotonic()
+        now = time.time()
         with self._lock:
             exp = self._items.get(key)
             return exp is not None and exp > now
 
     def remember(self, key, ttl):
         """登记一个 key（不返回是否见过），超上限时清理过期与最旧条目。"""
-        now = time.monotonic()
+        now = time.time()
         with self._lock:
             self._items[key] = now + float(ttl)
-            if len(self._items) > self._max:
-                self._items = {k: v for k, v in self._items.items()
-                               if v > now}
-                if len(self._items) > self._max:
-                    for k in sorted(self._items, key=self._items.get)[
-                            :len(self._items) - self._max]:
-                        self._items.pop(k, None)
+            self._prune_locked(now)
+            snapshot = dict(self._items)
+        self._persist(snapshot)
 
     def seen(self, key, ttl):
         """兼容旧调用：检查并登记，返回 True 表示此前已见过。"""
@@ -841,11 +1029,13 @@ class SpaWatcher:
     _CONFIG_TTL = 5.0
 
     def __init__(self, config_loader, nft_writer=None, notify=None,
-                 secret_path=None):
+                 secret_path=None, replay_path=None):
         self._config_loader = config_loader
         self._nft_writer = nft_writer or _default_nft_writer
         self._notify = notify or _default_notify
         self._secret_path = secret_path or SPA_SECRET_PATH
+        self._replay_path = (replay_path if replay_path is not None
+                             else SPA_REPLAY_PATH)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._reload_event = threading.Event()
@@ -856,8 +1046,8 @@ class SpaWatcher:
         self._last_error = ''
         self._allowed_count = 0
         self._dropped_count = 0
-        self._replay = ReplayCache()
-        self._hmac_replay = ReplayCache()
+        self._replay = ReplayCache(persist_path=self._replay_path)
+        self._hmac_replay = ReplayCache(persist_path=self._replay_path)
         self._conf_cache = None
         self._raw_cfg = {}
         self._conf_at = 0.0
@@ -1097,7 +1287,8 @@ class SpaWatcher:
             if self._replay.has(info['digest']):
                 return self._reject('重放包已丢弃')
             ip = resolve_allowed_ip(source_ip, info['access_ip'],
-                                    conf['use_source_ip'])
+                                    use_source_ip=conf['use_source_ip'],
+                                    source_ip_mode=conf.get('source_ip_mode'))
             try:
                 addr = ipaddress.ip_address(ip)
             except ValueError:

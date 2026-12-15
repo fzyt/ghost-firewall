@@ -204,6 +204,7 @@ function app() {
       port: 62201,
       allow_ttl: 18000,
       max_skew: 120,
+      source_ip_mode: 'source_only',
       use_source_ip: true,
       keys_set: false,
       runtime: null,
@@ -2278,6 +2279,9 @@ function app() {
         this.spa.port = Number(d.port || 62201);
         this.spa.allow_ttl = Number(d.allow_ttl || 18000);
         this.spa.max_skew = Number(d.max_skew || 120);
+        this.spa.source_ip_mode = ['source_only', 'strict_match', 'packet_ip'].includes(d.source_ip_mode)
+          ? d.source_ip_mode
+          : (d.use_source_ip === false ? 'packet_ip' : 'source_only');
         this.spa.use_source_ip = d.use_source_ip !== false;
         this.spa.keys_set = !!d.keys_set;
         this.spa.runtime = d.runtime || null;
@@ -2296,18 +2300,25 @@ function app() {
       this.spa.error = '';
       this.spa.message = '';
       try {
+        const mode = ['source_only', 'strict_match', 'packet_ip'].includes(this.spa.source_ip_mode)
+          ? this.spa.source_ip_mode
+          : 'source_only';
         const r = await api.post('/api/spa/config', {
           enabled: !!this.spa.enabled,
           port: Number(this.spa.port || 0),
           allow_ttl: Number(this.spa.allow_ttl || 0),
           max_skew: Number(this.spa.max_skew || 0),
-          use_source_ip: !!this.spa.use_source_ip,
+          source_ip_mode: mode,
+          use_source_ip: mode !== 'packet_ip',
         });
         const d = unwrap(r) || {};
         this.spa.enabled = !!d.enabled;
         this.spa.port = Number(d.port || this.spa.port);
         this.spa.allow_ttl = Number(d.allow_ttl || this.spa.allow_ttl);
         this.spa.max_skew = Number(d.max_skew || this.spa.max_skew);
+        this.spa.source_ip_mode = ['source_only', 'strict_match', 'packet_ip'].includes(d.source_ip_mode)
+          ? d.source_ip_mode
+          : (d.use_source_ip === false ? 'packet_ip' : mode);
         this.spa.use_source_ip = d.use_source_ip !== false;
         this.spa.keys_set = !!d.keys_set;
         this.spa.runtime = d.runtime || this.spa.runtime;

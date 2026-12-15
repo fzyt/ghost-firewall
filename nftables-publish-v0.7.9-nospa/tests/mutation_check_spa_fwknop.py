@@ -276,10 +276,46 @@ MUTATIONS = [
     ('M7  客户端命令退回错误的 fwknop 参数',
      SPA,
      [("""    return ('fwknop -n default --rc-file ~/.fwknoprc\\n'
-            'fwknop -A %s -s -D <服务器地址> -p %d --rc-file ~/.fwknoprc'
-            % (DEFAULT_ACCESS_SERVICE, port))""",
+            'fwknop -A %s %s -D <服务器地址> -p %d --rc-file ~/.fwknoprc'
+            % (DEFAULT_ACCESS_SERVICE, mode_args, port))""",
        """    return ('fwknop -a <服务器地址> -A %s -m 1 -u ghost -p %d '
             '-f ~/.fwknoprc' % (DEFAULT_ACCESS_SERVICE, port))""")]),
+
+    # M8: strict_match 去掉包内 IP 与真实源 IP 相等校验（MITM 抢跑生效）
+    ('M8  strict_match 去掉包内 IP 与真实源 IP 相等校验',
+     SPA,
+     [("""        if saddr != caddr:
+            raise SpaError('strict_match 包内 IP 与真实源 IP 不一致')""",
+       """        if False:
+            raise SpaError('strict_match 包内 IP 与真实源 IP 不一致')""")]),
+
+    # M8: source_ip_mode 非法值不再被校验拒绝
+    ('M8  validate_spa_config 不再拒绝非法 source_ip_mode',
+     SPA,
+     [("""        if mode not in SOURCE_IP_MODES:
+            raise SpaError('source_ip_mode 必须是 %s 之一: %r'
+                           % ('/'.join(SOURCE_IP_MODES), raw_mode))""",
+       """        if False:
+            raise SpaError('source_ip_mode 必须是 %s 之一: %r'
+                           % ('/'.join(SOURCE_IP_MODES), raw_mode))""")]),
+
+    # M9: ReplayCache 启动不加载持久化文件（重启后重放绕过）
+    ('M9  ReplayCache 启动不加载持久化文件',
+     SPA,
+     [("""        self._persist_path = persist_path or None
+        if self._persist_path:
+            self._load()""",
+       """        self._persist_path = persist_path or None
+        if False:
+            self._load()""")]),
+
+    # M9: ReplayCache 新增条目不写盘（重启后重放绕过）
+    ('M9  ReplayCache remember 不落盘',
+     SPA,
+     [("""            snapshot = dict(self._items)
+        self._persist(snapshot)""",
+       """            snapshot = dict(self._items)
+        pass""")]),
 
     # L1: 去掉用户名字符集/长度白名单
     ('L1  用户名字符集/长度白名单失效',
