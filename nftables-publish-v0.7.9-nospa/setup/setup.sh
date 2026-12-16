@@ -1265,6 +1265,198 @@ PYEOF
 }
 
 # ============================================================
+# WAN 接口 4 级确定性判定（与 backend/wan_detect.py 口径一致）
+# ============================================================
+# 1) UCI wan.proto=pppoe 或 /sys/class/net/pppoe-wan 存在 → pppoe-wan
+# 2) UCI wan.proto 非 pppoe 且 device/ifname 合法且非 LAN/虚拟口 → 该接口
+# 3) /proc/net/route 默认路由出口，排除 LAN/桥成员/虚拟口 → 该接口
+# 4) /sys/class/net 排除 lo/LAN 桥/桥成员/虚拟口，carrier=1 优先、
+#    其次 operstate=up、再按字典序取第一个；全无返回空串。
+_wan_iface_is_virtual() {
+    case "$1" in
+        ''|lo) return 0 ;;
+    esac
+    case "$1" in
+        wg*|docker*|veth*|virbr*|tun*|tap*|sit*|gre*|ip6tnl*|ifb*|teql*|br-*) return 0 ;;
+    esac
+    return 1
+}
+
+_wan_iface_is_excluded() {
+    local _name="$1" _lan="$2" _members="$3"
+    if _wan_iface_is_virtual "$_name"; then return 0; fi
+    if [ "$_name" = "$_lan" ]; then return 0; fi
+    case " $_members " in
+        *" $_name "*) return 0 ;;
+    esac
+    return 1
+}
+
+# 从 UCI 文本解析 wan 段与 LAN 桥成员口，输出 key=value 行。
+_uci_detect_wan_fields() {
+    local net_conf="$1" lan_iface="$2"
+    if [ ! -r "$net_conf" ]; then
+        return 0
+    fi
+    awk -v lan="$lan_iface" -v q="'" '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function unq(s,   f, l) {
+        s = trim(s)
+        if (length(s) >= 2) {
+            f = substr(s, 1, 1); l = substr(s, length(s), 1)
+            if ((f == "\"" || f == q) && f == l) {
+                s = substr(s, 2, length(s) - 2)
+            }
+        }
+        return s
+    }
+    /^[ \t]*config[ \t]+/ {
+        if (sect == "device" && dev_name == lan && dev_ports != "") {
+            print "lan_ports=" dev_ports
+        }
+        line = trim($0)
+        if (line ~ /^config[ \t]+interface[ \t]+/) {
+            sect = "interface"
+            tmp = line; sub(/^config[ \t]+interface[ \t]+/, "", tmp)
+            split(tmp, a, /[ \t]+/)
+            sec_name = unq(a[1])
+        } else if (line ~ /^config[ \t]+device([ \t]+|$)/) {
+            sect = "device"; sec_name = ""
+        } else {
+            sect = "other"; sec_name = ""
+        }
+        dev_name = ""; dev_ports = ""
+        next
+    }
+    {
+        line = trim($0)
+        if (line == "" || substr(line, 1, 1) == "#") next
+        if (line !~ /^(option|list)[ \t]+/) next
+        kind = line; sub(/[ \t].*$/, "", kind)
+        rest = line; sub(/^(option|list)[ \t]+/, "", rest)
+        key = rest; sub(/[ \t].*$/, "", key)
+        val = rest; sub(/^[^ \t]+[ \t]*/, "", val)
+        if (sect == "interface" && sec_name == "wan" && kind == "option") {
+            if (key == "proto") print "wan_proto=" unq(val)
+            else if (key == "device") print "wan_device=" unq(val)
+            else if (key == "ifname") print "wan_ifname=" unq(val)
+        } else if (sect == "device") {
+            if (kind == "option" && key == "name") dev_name = unq(val)
+            else if (key == "ports") {
+                t = val; gsub(/"/, "", t); gsub(q, "", t)
+                n = split(t, arr, /[ \t]+/)
+                for (i = 1; i <= n; i++)
+                    if (arr[i] != "") dev_ports = dev_ports (dev_ports == "" ? "" : " ") arr[i]
+            }
+        }
+    }
+    END {
+        if (sect == "device" && dev_name == lan && dev_ports != "")
+            print "lan_ports=" dev_ports
+    }
+    ' "$net_conf" 2>/dev/null || true
+}
+
+detect_wan_iface() {
+    local lan_iface="${1:-br-lan}"
+    local sys_net="${SYS_NET_DIR:-/sys/class/net}"
+    local proc_route="${PROC_ROUTE_FILE:-/proc/net/route}"
+    local net_conf="${NETWORK_CONF_FILE:-/etc/config/network}"
+    local wan_proto='' wan_device='' wan_ifname='' lan_ports=''
+    local _k _v _uci_out _m _p members='' _iface _dest _rest
+    local best='' best_rank=9 _name _carrier _oper _rank
+
+    _uci_out="$(_uci_detect_wan_fields "$net_conf" "$lan_iface")"
+    while IFS='=' read -r _k _v; do
+        case "$_k" in
+            wan_proto) wan_proto="$_v" ;;
+            wan_device) wan_device="$_v" ;;
+            wan_ifname) wan_ifname="$_v" ;;
+            lan_ports) if [ -n "$_v" ]; then lan_ports="$_v"; fi ;;
+        esac
+    done <<EOF
+${_uci_out}
+EOF
+
+    if [ -d "$sys_net/$lan_iface/brif" ]; then
+        for _m in "$sys_net/$lan_iface/brif"/*; do
+            if [ -e "$_m" ] || [ -L "$_m" ]; then
+                _m="${_m##*/}"
+                case " $members " in
+                    *" $_m "*) ;;
+                    *) members="$members $_m" ;;
+                esac
+            fi
+        done
+    fi
+    if [ -n "$lan_ports" ]; then
+        for _p in $lan_ports; do
+            case " $members " in
+                *" $_p "*) ;;
+                *) members="$members $_p" ;;
+            esac
+        done
+    fi
+    members="$(printf '%s\n' "$members" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ' 2>/dev/null || true)"
+
+    # 优先级 1：PPPoE 显式开启
+    if [ "$wan_proto" = "pppoe" ] || [ -e "$sys_net/pppoe-wan" ] || [ -L "$sys_net/pppoe-wan" ]; then
+        printf '%s\n' "pppoe-wan"
+        return 0
+    fi
+
+    # 优先级 2：UCI 显式非 PPPoE WAN
+    if [ -n "$wan_proto" ] && [ "$wan_proto" != "pppoe" ]; then
+        local wan_dev="$wan_device"
+        if [ -z "$wan_dev" ]; then wan_dev="$wan_ifname"; fi
+        if [ -n "$wan_dev" ]; then
+            if printf '%s' "$wan_dev" | LC_ALL=C grep -Eq '^[A-Za-z0-9_.-]{1,32}$'; then
+                if ! _wan_iface_is_excluded "$wan_dev" "$lan_iface" "$members"; then
+                    printf '%s\n' "$wan_dev"
+                    return 0
+                fi
+            fi
+        fi
+    fi
+
+    # 优先级 3：内核默认路由出口
+    if [ -r "$proc_route" ]; then
+        while read -r _iface _dest _rest; do
+            if [ -n "$_iface" ] && [ "$_dest" = "00000000" ]; then
+                if ! _wan_iface_is_excluded "$_iface" "$lan_iface" "$members"; then
+                    printf '%s\n' "$_iface"
+                    return 0
+                fi
+            fi
+        done < "$proc_route"
+    fi
+
+    # 优先级 4：非 LAN 物理口排除法（carrier=1 > operstate=up > 字典序）
+    if [ -d "$sys_net" ]; then
+        for _name in $(ls "$sys_net" 2>/dev/null | LC_ALL=C sort); do
+            if [ ! -d "$sys_net/$_name" ]; then continue; fi
+            if _wan_iface_is_excluded "$_name" "$lan_iface" "$members"; then continue; fi
+            if [ -d "$sys_net/$_name/brif" ]; then continue; fi
+            _carrier='' _oper=''
+            if [ -r "$sys_net/$_name/carrier" ]; then
+                _carrier="$(cat "$sys_net/$_name/carrier" 2>/dev/null || true)"
+            fi
+            if [ -r "$sys_net/$_name/operstate" ]; then
+                _oper="$(cat "$sys_net/$_name/operstate" 2>/dev/null || true)"
+            fi
+            if [ "$_carrier" = "1" ]; then _rank=0
+            elif [ "$_oper" = "up" ]; then _rank=1
+            else _rank=2; fi
+            if [ "$_rank" -lt "$best_rank" ]; then best="$_name"; best_rank="$_rank"; fi
+        done
+    fi
+    if [ -n "$best" ]; then
+        printf '%s\n' "$best"
+    fi
+    return 0
+}
+
+# ============================================================
 # 工具函数
 # ============================================================
 is_interactive() {
@@ -2406,14 +2598,9 @@ init_config() {
         LAN_IFACE="$(uci -q get network.lan.device 2>/dev/null || uci -q get network.lan.ifname 2>/dev/null || echo 'br-lan')"
     fi
     if [ -z "$WAN_IFACE" ]; then
-        local wan_proto
-        wan_proto="$(uci -q get network.wan.proto 2>/dev/null || true)"
-        if [ "$wan_proto" = "pppoe" ]; then
-            WAN_IFACE="pppoe-wan"
-        elif [ -n "$wan_proto" ]; then
-            WAN_IFACE="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || echo 'eth0')"
-        else
-            WAN_IFACE="pppoe-wan"  # 默认 pppoe
+        WAN_IFACE="$(detect_wan_iface "$LAN_IFACE")"
+        if [ -z "$WAN_IFACE" ]; then
+            warn "未检测到独立 WAN 口（当前物理网卡均在 LAN 桥内），WAN 接口留空"
         fi
     fi
 
@@ -2455,7 +2642,11 @@ init_config() {
 
     # 自动检测 IPv6 前缀
     local wan_prefix6 ula_prefix6
-    wan_prefix6="$(ip -6 addr show "$WAN_IFACE" 2>/dev/null | grep 'inet6.*global' | awk '{print $2}' | head -1 | cut -d/ -f1)"
+    if [ -n "$WAN_IFACE" ]; then
+        wan_prefix6="$(ip -6 addr show "$WAN_IFACE" 2>/dev/null | grep 'inet6.*global' | awk '{print $2}' | head -1 | cut -d/ -f1 || true)"
+    else
+        wan_prefix6=""
+    fi
     ula_prefix6="$(ip -6 addr show "$LAN_IFACE" 2>/dev/null | grep 'inet6.*fd' | awk '{print $2}' | head -1 | cut -d/ -f1 || echo '')"
 
     # 随机端口敲门
@@ -2486,6 +2677,7 @@ init_config() {
     cat > "$CONFIG_FILE" <<EOF
 {
     "wan_if": "${WAN_IFACE}",
+    "wan_if_mode": "auto",
     "lan_if": "${LAN_IFACE}",
     "router_ip4": "${router_ip4}",
     "router_ip6": "",
@@ -2768,21 +2960,26 @@ setup_nftables() {
         return
     fi
 
-    # 自动检测网络接口
-    # PPPoE 拨号时必须用 pppoe-wan 虚拟接口，不能用物理接口
-    local wan_proto
-    wan_proto="$(uci -q get network.wan.proto 2>/dev/null || true)"
-    if [ "$wan_proto" = "pppoe" ]; then
-        WAN_IFACE="pppoe-wan"
-    else
-        WAN_IFACE="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || echo 'eth0')"
-    fi
+    # 自动检测网络接口（与后端 wan_detect.py 一致的四级判定）
     LAN_IFACE="$(uci -q get network.lan.device 2>/dev/null || uci -q get network.lan.ifname 2>/dev/null || echo 'br-lan')"
+    WAN_IFACE="$(detect_wan_iface "$LAN_IFACE")"
+    if [ -z "$WAN_IFACE" ]; then
+        warn "未检测到独立 WAN 口（当前物理网卡均在 LAN 桥内），WAN_IFACE 留空"
+    fi
 
-    info "检测到 WAN 接口: ${WAN_IFACE}"
+    info "检测到 WAN 接口: ${WAN_IFACE:-（无独立 WAN 口）}"
     info "检测到 LAN 接口: ${LAN_IFACE}"
 
     mkdir -p "$(dirname "$NFTABLES_CONF")"
+
+    local wan_define_line wan_masq_line
+    if [ -n "$WAN_IFACE" ]; then
+        wan_define_line="define WAN_IFACE = ${WAN_IFACE}"
+        wan_masq_line="        oifname \$WAN_IFACE masquerade"
+    else
+        wan_define_line="# 未检测到独立 WAN 口，不生成 WAN_IFACE 定义"
+        wan_masq_line="        # 未检测到独立 WAN 口，跳过 WAN NAT 伪装"
+    fi
 
     cat > "$NFTABLES_CONF" <<NFT
 #!/usr/sbin/nft -f
@@ -2800,7 +2997,7 @@ setup_nftables() {
 #    SSH(22) 和管理面板对公网全开，与本项目「端口敲门才能放行」的设计矛盾。
 
 define LAN_IFACE = ${LAN_IFACE}
-define WAN_IFACE = ${WAN_IFACE}
+${wan_define_line}
 
 table inet filter {
     # 服务端口集合（仅供排查参考，input 链不按此放行 WAN 流量）
@@ -2859,7 +3056,7 @@ table nat {
 
     chain postrouting {
         type nat hook postrouting priority srcnat;
-        oifname \$WAN_IFACE masquerade
+${wan_masq_line}
     }
 }
 NFT

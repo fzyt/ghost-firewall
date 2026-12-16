@@ -98,6 +98,9 @@ const ONLY_PAGE = (process.argv.find(a => a.startsWith('--page=')) || '').split(
 //   deleteWgPeer()   标签「删除」               -> 删除设备并清掉其密钥，热更新 wg0
 // 四个都归破坏性档，默认档必须跳过，要显式 --destructive。
 // toggleWgPeer 的标签不含破坏性关键词，判据靠英文动作名。
+// 2026-12-16 新增（WAN 接口 4 级判定 / manual 模式）：
+//   syncWanIf()   标签「同步为检测接口」 -> 把 config.wan_if 改成检测到的接口并走保存流程
+// 归网络级，默认档必须跳过，要显式 --allow-network。
 const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist|saveDnsUpstream|addCustomLocalDomain|deleteCustomLocalDomain|saveDhcpDns|saveKnockNotify|testKnockWebhook|testDdnsWebhook|saveSpaConfig|generateSpaKeys|clearGeneratedSpaKeys|保存 SPA 配置|生成新密钥|清空密钥显示|saveWgConfig|addWgPeer|toggleWgPeer|deleteWgPeer|保存 WireGuard 配置|添加设备)/i;
 
 // 基础设施级操作：会改网络/系统自身状态。
@@ -124,7 +127,7 @@ const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|a
 // （几百 MB 的下载 + 写盘），归网络级。
 //
 // 所以现在动作名和中文标签都写全。
-const NETWORK_PAT = /(restartNetwork|重启网络|saveNetworkConfig|保存网络配置|togglePppoe|PPPoE\s*拨号|installChinaIps|安装中国IP|updateChinaIps|立即刷新中国IP|installIpv6Cron|安装定时更新|repairInitScript|修复 init|install_ipv6|updateIpv6\s*\(\)|reboot|重启路由器|saveLanMembers|保存 LAN 成员口)/i;
+const NETWORK_PAT = /(restartNetwork|重启网络|saveNetworkConfig|保存网络配置|togglePppoe|PPPoE\s*拨号|installChinaIps|安装中国IP|updateChinaIps|立即刷新中国IP|installIpv6Cron|安装定时更新|repairInitScript|修复 init|install_ipv6|updateIpv6\s*\(\)|reboot|重启路由器|saveLanMembers|保存 LAN 成员口|syncWanIf|同步为检测接口)/i;
 
 // 侧边栏 14 个导航按钮是"测试的搬运工"而不是被测对象：点了会改 currentNav，
 // 把当前页的元素全换掉，后续 nth() 就指错位置了。probe 阶段已经逐个点过

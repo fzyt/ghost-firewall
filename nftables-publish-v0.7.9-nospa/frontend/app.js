@@ -289,6 +289,7 @@ function app() {
       wan_pppoe_username: '',
       wan_pppoe_password: '',
     },
+    wanDetect: {},
     availableInterfaces: '',
     interfaceList: [],
     autoDetected: false,
@@ -543,6 +544,7 @@ function app() {
       await this.loadConfig();
       await this.loadSpaConfig();
       await this.loadNetworkConfig();
+      await this.loadWanDetect();
       // 默认页「当前连接」与 WireGuard 在线设备需要 deviceInfo / wg 状态；
       // 放在防火墙状态四行锚点之后，不打乱默认页首屏顺序。
       await this.loadDeviceInfo();
@@ -721,6 +723,7 @@ function app() {
       try { await this.loadFirewallStatus(); } catch (_) {}
       try { await this.loadConfig(); } catch (_) {}
       try { await this.loadNetworkConfig(); } catch (_) {}
+      try { await this.loadWanDetect(); } catch (_) {}
       try { await this.loadInterfaces(); } catch (_) {}
       try { await this.loadLogdConfig(); } catch (_) {}
       try { await this.loadDdns(); } catch (_) {}
@@ -829,6 +832,7 @@ function app() {
         if (!this.config.access_mode) this.config.access_mode = 'lan';
         // 敲门协议：旧配置没有这个键时回落 udp（保持既有行为）
         if (!this.config.knock_protocol) this.config.knock_protocol = 'udp';
+        if (!this.config.wan_if_mode) this.config.wan_if_mode = 'auto';
         if (!this.config.forward_rules || this.config.forward_rules.length === 0) {
           this.config.forward_rules = [];
         }
@@ -844,6 +848,7 @@ function app() {
         if (!this.config.lan_allowed_ports) this.config.lan_allowed_ports = '';
         if (!this.config.access_mode) this.config.access_mode = 'lan';
         if (!this.config.wan_pppoe) this.config.wan_pppoe = false;
+        if (!this.config.wan_if_mode) this.config.wan_if_mode = 'auto';
         if (this.config.dns_lan_resolver_enabled === undefined) this.config.dns_lan_resolver_enabled = false;
         if (!this.config.dns_lan_servers) this.config.dns_lan_servers = ['192.168.100.218'];
         if (this.config.dns_lan_log === undefined) this.config.dns_lan_log = false;
@@ -920,6 +925,7 @@ function app() {
             this.showToast('已保存，但存在风险：' + high[0].message, 'error');
           }
         }
+        await this.loadWanDetect();
       } catch (e) {
         // 后端 409 CONFIG_REV_REQUIRED（2026-11-05 P1-24 起强制要求版本号）：
         // 请求里没带 config_rev —— 通常意味着这次保存用的不是从
@@ -1015,10 +1021,12 @@ function app() {
 
     togglePppoe() {
       this.networkConfig.wan_pppoe = !this.networkConfig.wan_pppoe;
-      if (this.networkConfig.wan_pppoe) {
-        this.config.wan_if = 'pppoe-wan';
-      } else {
-        this.config.wan_if = this.networkConfig.wan_device || '';
+      if (this.config.wan_if_mode !== 'manual') {
+        if (this.networkConfig.wan_pppoe) {
+          this.config.wan_if = 'pppoe-wan';
+        } else {
+          this.config.wan_if = this.networkConfig.wan_device || '';
+        }
       }
       this.showToast('已切换 PPPoE，请保存防火墙配置以使更改生效');
     },
@@ -1051,11 +1059,13 @@ function app() {
           wan_pppoe_password: data.wan_pppoe_password || '',
         };
 
-        // nftables wan_if：PPPoE 时固定 pppoe-wan，否则用 network 中的设备
-        if (this.networkConfig.wan_pppoe) {
-          this.config.wan_if = 'pppoe-wan';
-        } else if (this.networkConfig.wan_device) {
-          this.config.wan_if = this.networkConfig.wan_device;
+        // nftables wan_if：manual 模式保留手工值；auto 模式跟随网络配置
+        if (this.config.wan_if_mode !== 'manual') {
+          if (this.networkConfig.wan_pppoe) {
+            this.config.wan_if = 'pppoe-wan';
+          } else if (this.networkConfig.wan_device) {
+            this.config.wan_if = this.networkConfig.wan_device;
+          }
         }
         if (data.lan_device) {
           this.config.lan_if = data.lan_device;
@@ -1072,6 +1082,35 @@ function app() {
       } catch (e) {
         console.error('加载网络配置失败:', e);
       }
+    },
+
+    async loadWanDetect() {
+      try {
+        const data = await api.get('/api/network/wan-detect');
+        this.wanDetect = {
+          wan_if: data.wan_if || '',
+          source: data.source || '',
+          reason: data.reason || '',
+          is_pppoe: !!data.is_pppoe,
+          candidates: data.candidates || [],
+          lan_members: data.lan_members || [],
+          configured_wan_if: data.configured_wan_if || '',
+          wan_if_mode: data.wan_if_mode || 'auto',
+          mismatch: !!data.mismatch,
+        };
+      } catch (e) {
+        console.error('加载 WAN 接口探测结果失败:', e);
+        this.wanDetect = {};
+      }
+    },
+
+    async syncWanIf() {
+      if (!this.wanDetect || !this.wanDetect.wan_if) {
+        this.showToast('未检测到可用的独立 WAN 接口', 'error');
+        return;
+      }
+      this.config.wan_if = this.wanDetect.wan_if;
+      await this.saveConfig();
     },
 
     async loadLanMembers() {
@@ -1123,9 +1162,15 @@ function app() {
       }
       this.lanMembersSaving = true;
       try {
-        await api.post('/api/network/lan-members', { members: this.lanMembersDraft });
+        const res = await api.post('/api/network/lan-members', { members: this.lanMembersDraft });
         this.lanMembers = [...this.lanMembersDraft];
-        this.showToast('LAN 成员口已保存，请重启网络生效', 'success');
+        if (res && res.wan_if_changed && res.wan_if) {
+          this.showToast('LAN 成员口已保存，WAN 接口已同步为 ' + res.wan_if + '（请重启网络生效）', 'success');
+        } else {
+          this.showToast('LAN 成员口已保存，请重启网络生效', 'success');
+        }
+        await this.loadNetworkConfig();
+        await this.loadWanDetect();
       } catch (e) {
         this.showToast('保存失败: ' + e.message, 'error');
       } finally {
@@ -1136,8 +1181,14 @@ function app() {
     async saveNetworkConfig() {
       this.networkSaving = true;
       try {
-        await api.post('/api/network/config', this.networkConfig);
-        this.showToast('网络配置已保存', 'success');
+        const res = await api.post('/api/network/config', this.networkConfig);
+        if (res && res.wan_if_changed && res.wan_if) {
+          this.showToast('网络配置已保存，WAN 接口已同步为 ' + res.wan_if + '（请前往防火墙规则页应用规则生效）', 'success');
+        } else {
+          this.showToast('网络配置已保存', 'success');
+        }
+        await this.loadNetworkConfig();
+        await this.loadWanDetect();
       } catch (e) {
         if (e.code === 'RULES_NOT_APPLIED') {
           alert(e.message);

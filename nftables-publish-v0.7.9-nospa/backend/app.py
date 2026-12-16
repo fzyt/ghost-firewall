@@ -11,6 +11,7 @@ import platform_mode
 import spa_fwknop
 import wg_vpn
 import qr_svg
+import wan_detect
 
 # ======================= 认证配置 =======================
 AUTH_PASSWORD_FILE = os.environ.get(
@@ -965,6 +966,8 @@ def _security_headers(resp):
 DEFAULT_CONFIG = {
     # 网络接口
     "wan_if": "pppoe-wan",
+    # auto: 4 级探测自动同步；manual: 保留手工指定的 wan_if
+    "wan_if_mode": "auto",
     "lan_if": "br-lan",
     "router_ip4": "192.168.100.1",
     "router_ip6": "",
@@ -2020,6 +2023,10 @@ def validate_config(cfg):
         v = str(cfg.get(key, '') or '')
         if v and not _RE_IFACE.match(v):
             errs.append(f'{key} 接口名非法: {v!r}（只允许字母数字及 _ . -，最长 32）')
+
+    if 'wan_if_mode' in cfg and cfg.get('wan_if_mode') not in ('auto', 'manual'):
+        errs.append('wan_if_mode 只能是 auto 或 manual，实际收到 '
+                    f"{cfg.get('wan_if_mode')!r}")
 
     for key, ver, optional in (('router_ip4', 4, False), ('trusted_ip4', 4, True),
                                ('router_ip6', 6, True), ('trusted_ip6', 6, True)):
@@ -4977,6 +4984,40 @@ def get_interfaces():
     return jsonify({"success": True, "interfaces": interfaces})
 
 
+def _detect_wan_interface_for_config(config=None, lan_if=None):
+    """按当前配置的 lan_if 与模块路径常量探测 WAN 接口。"""
+    cfg = config if isinstance(config, dict) else {}
+    if not lan_if:
+        lan_if = _safe_iface(cfg.get('lan_if'), 'br-lan')
+    return wan_detect.detect_wan_interface(
+        lan_if=lan_if,
+        network_conf_path=NETWORK_CONF_PATH,
+        sys_net_dir=SYSFS_NET_ROOT,
+    )
+
+
+def _correct_legacy_wan_if_on_startup():
+    """启动纠偏：旧配置写死 pppoe-wan 但机器实际非 PPPoE 时改成真实物理口。
+
+    只写配置不重下发规则（启动阶段重下发风险太大）。返回 [INFO] 文案或空串。
+    """
+    if not os.path.exists(CONFIG_PATH):
+        return ''
+    wc = load_config()
+    if (platform_mode.is_linux_server(wc)
+            or str(wc.get('wan_if_mode') or 'auto') == 'manual'
+            or str(wc.get('wan_if') or '') != 'pppoe-wan'):
+        return ''
+    det = _detect_wan_interface_for_config(wc)
+    if (det.get('source') not in ('uci_wan', 'default_route', 'non_lan_physical')
+            or det.get('is_pppoe') or not det.get('wan_if')):
+        return ''
+    wc['wan_if'] = det['wan_if']
+    save_config(wc)
+    return (f"WAN 接口自动纠偏: pppoe-wan -> {det['wan_if']}"
+            f"（依据: {det.get('source')}: {det.get('reason')}）")
+
+
 @app.route('/api/network/config', methods=['GET'])
 def get_network_config():
     """读取 OpenWrt 网络配置"""
@@ -4992,6 +5033,32 @@ def get_network_config():
     except Exception as e:
         return jsonify({"success": False, "message": f"读取网络配置失败: {str(e)}"}), 500
     return jsonify({"success": True, **config})
+
+
+@app.route('/api/network/wan-detect', methods=['GET'])
+def get_wan_detect():
+    """只读返回 4 级 WAN 探测结果与当前配置对比（受全局鉴权保护）。"""
+    try:
+        web_config = load_config()
+        detected = _detect_wan_interface_for_config(web_config)
+        configured = str(web_config.get('wan_if') or '')
+        mode = str(web_config.get('wan_if_mode') or 'auto')
+        return jsonify({
+            "success": True,
+            "wan_if": detected.get("wan_if", ""),
+            "source": detected.get("source", ""),
+            "reason": detected.get("reason", ""),
+            "is_pppoe": bool(detected.get("is_pppoe")),
+            "candidates": detected.get("candidates", []),
+            "lan_members": detected.get("lan_members", []),
+            "configured_wan_if": configured,
+            "wan_if_mode": mode,
+            "mismatch": bool(detected.get("wan_if")
+                             and detected.get("wan_if") != configured),
+        })
+    except Exception as e:
+        return jsonify({"success": False,
+                        "message": f"WAN 接口探测失败: {e}"}), 500
 
 
 def _ensure_lan_essentials(path, has_pppoe=False):
@@ -5060,6 +5127,8 @@ def save_network_config():
         if data.get('wan_pppoe', False):
             _ensure_lan_essentials(NETWORK_CONF_PATH, has_pppoe=True)
         # 同步 LAN IP 到 Web 配置
+        web_config = load_config()
+        web_dirty = False
         with open(NETWORK_CONF_PATH, 'r') as f:
             content = f.read()
         lan_block, _ls, _le = _uci_find_section(content, 'interface', 'lan')
@@ -5070,12 +5139,43 @@ def save_network_config():
                 if kind == 'option' and key == 'ipaddr':
                     new_ip = val
                     break
-            if new_ip:
-                web_config = load_config()
-                if web_config.get('router_ip4') != new_ip:
-                    web_config['router_ip4'] = new_ip
-                    save_config(web_config)
-        return jsonify({"success": True, "message": "网络配置已保存（需重启网络生效）"})
+            if new_ip and web_config.get('router_ip4') != new_ip:
+                web_config['router_ip4'] = new_ip
+                web_dirty = True
+
+        # WAN 接口联动：auto 模式下随 PPPoE 开关切换；manual 模式不动。
+        synced_wan = ''
+        if str(web_config.get('wan_if_mode') or 'auto') != 'manual':
+            lan_if = _safe_iface(web_config.get('lan_if'), 'br-lan')
+            if data.get('wan_pppoe', False):
+                new_wan = 'pppoe-wan'
+            else:
+                detected = _detect_wan_interface_for_config(
+                    web_config, lan_if=lan_if)
+                new_wan = detected.get('wan_if') or ''
+                if not new_wan:
+                    cand = str(data.get('wan_device') or '').strip()
+                    if (cand and _RE_IFACE.match(cand)
+                            and not wan_detect.is_excluded_interface(
+                                cand, lan_if,
+                                detected.get('lan_members') or [])):
+                        new_wan = cand
+            if new_wan and new_wan != str(web_config.get('wan_if') or ''):
+                web_config['wan_if'] = new_wan
+                web_dirty = True
+                synced_wan = new_wan
+        if web_dirty:
+            save_config(web_config)
+        message = "网络配置已保存（需重启网络生效）"
+        if synced_wan:
+            message = (f"网络配置已保存，WAN 接口已同步为 {synced_wan}"
+                       "（请前往防火墙规则页应用规则生效）")
+        return jsonify({
+            "success": True,
+            "message": message,
+            "wan_if": web_config.get("wan_if", ""),
+            "wan_if_changed": bool(synced_wan),
+        })
     except ValueError as e:
         # 配置本身不合法（例如单网卡机器上要求开 PPPoE）属于客户端问题，
         # 走 400 + 明确 code，别混进 500 让前端只显示一句"保存失败"，
@@ -5283,11 +5383,38 @@ def save_lan_members():
     # 否则下次重启它照样会漂（接口名漂了，这个绑定又白改）。
     _refresh_iface_pin_map()
 
+    # auto 模式下 LAN 桥成员变化可能改变独立 WAN 口，重算并同步。
+    synced_wan = ''
+    current_wan = ''
+    try:
+        if os.path.exists(CONFIG_PATH):
+            web_config = load_config()
+            current_wan = str(web_config.get('wan_if') or '')
+            if str(web_config.get('wan_if_mode') or 'auto') != 'manual':
+                detected = _detect_wan_interface_for_config(
+                    web_config, lan_if=bridge)
+                changed, new_wan, _note = wan_detect.sync_wan_if_in_config(
+                    web_config, detected)
+                if changed:
+                    save_config(web_config)
+                    synced_wan = new_wan
+                    current_wan = new_wan
+    except Exception as e:
+        print(f'[WARN] LAN 成员口保存后同步 WAN 接口失败（不影响保存结果）: '
+              f'{type(e).__name__}: {e}', flush=True)
+
+    message = "LAN 成员口已保存（需重启网络生效，期间会断网）"
+    if synced_wan:
+        message = (f"LAN 成员口已保存（需重启网络生效，期间会断网），"
+                   f"WAN 接口已同步为 {synced_wan}"
+                   "（请前往防火墙规则页应用规则生效）")
     return jsonify({
         "success": True,
         "bridge": bridge,
         "members": members,
-        "message": "LAN 成员口已保存（需重启网络生效，期间会断网）",
+        "wan_if": current_wan,
+        "wan_if_changed": bool(synced_wan),
+        "message": message,
     })
 
 
@@ -17591,6 +17718,15 @@ def _start_servers():
             print(f"[WARN] 恢复 WireGuard 接口失败（不影响启动）: {_wg_restore.get('error')}", flush=True)
     except Exception as e:
         print(f'[WARN] 恢复 WireGuard 接口异常（不影响启动）: {type(e).__name__}: {e}', flush=True)
+
+    # 历史遗留纠偏：旧版本把 wan_if 默认写成 pppoe-wan，但机器实际不是 PPPoE。
+    try:
+        _wan_msg = _correct_legacy_wan_if_on_startup()
+        if _wan_msg:
+            print(f'[INFO] {_wan_msg}', flush=True)
+    except Exception as e:
+        print(f'[WARN] WAN 接口启动纠偏失败（不影响启动）: '
+              f'{type(e).__name__}: {e}', flush=True)
 
     try:
         https_server.serve_forever()

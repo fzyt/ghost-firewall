@@ -1009,9 +1009,9 @@ phase_verify() {
         CHECK_FAILURES+=("knock_notify.py 没到位（本地或设备上缺这个文件）")
     fi
 
-    # WireGuard / 离线二维码 / SPA / 平台判定模块同样必须逐个比 md5 到位。
+    # WireGuard / 离线二维码 / SPA / 平台判定 / WAN 探测模块同样必须逐个比 md5 到位。
     local _extra_mod _extra_real _extra_md5_local _extra_md5_real
-    for _extra_mod in wg_vpn.py qr_svg.py spa_fwknop.py platform_mode.py; do
+    for _extra_mod in wg_vpn.py qr_svg.py spa_fwknop.py platform_mode.py wan_detect.py; do
         _extra_real="$APP_DIR/backend/$_extra_mod"
         _extra_md5_local="$(md5sum "$SRC/backend/$_extra_mod" 2>/dev/null | cut -d' ' -f1 || true)"
         _extra_md5_real="$(rssh "md5sum '$_extra_real' 2>/dev/null | cut -d' ' -f1" || true)"

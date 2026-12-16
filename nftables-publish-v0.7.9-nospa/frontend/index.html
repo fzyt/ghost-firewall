@@ -761,6 +761,39 @@
                 </div>
                 <p class="text-xs text-amber-600">⚠️ PPPoE 配置需要重启网络才能生效</p>
               </div>
+
+              <!-- WAN 接口模式与自动探测 -->
+              <div class="space-y-2 border-t pt-4">
+                <div class="flex items-center justify-between">
+                  <div>
+                    <label class="text-sm font-medium">WAN 接口模式</label>
+                    <p class="text-xs text-gray-500">auto：开启 PPPoE 用 pppoe-wan，否则自动选非 LAN 物理口；manual：手动指定</p>
+                  </div>
+                  <select x-model="config.wan_if_mode"
+                    class="border rounded px-2 py-1 text-sm focus:outline-none focus:border-black">
+                    <option value="auto">auto（自动判定）</option>
+                    <option value="manual">manual（手动指定）</option>
+                  </select>
+                </div>
+                <div class="text-xs text-gray-600 flex flex-wrap items-center gap-2">
+                  <span>自动探测：</span>
+                  <span class="font-mono" x-text="wanDetect.wan_if || '未检测到独立 WAN 口'"></span>
+                  <span class="text-gray-400" x-text="wanDetect.reason ? '（' + wanDetect.reason + '）' : ''"></span>
+                </div>
+                <div x-show="config.wan_if_mode === 'auto' && wanDetect.mismatch" class="flex items-center gap-2">
+                  <span class="text-xs text-amber-600" x-text="'当前配置 ' + (config.wan_if || '空') + ' 与检测结果不一致'"></span>
+                  <button @click="syncWanIf()"
+                    class="px-3 py-1 border border-black rounded text-xs hover:bg-gray-50">
+                    同步为检测接口
+                  </button>
+                </div>
+                <div x-show="config.wan_if_mode === 'manual'" class="space-y-1">
+                  <label class="block text-sm font-medium">防火墙 WAN 接口（手动）</label>
+                  <input type="text" x-model="config.wan_if" placeholder="eth1"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                  <p class="text-xs text-gray-400">手动模式下不会被自动探测覆盖，保存防火墙配置后生效</p>
+                </div>
+              </div>
             </div>
           </div>
 
