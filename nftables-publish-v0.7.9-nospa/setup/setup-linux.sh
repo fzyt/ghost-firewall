@@ -237,6 +237,10 @@ install_deps() {
         nftables nginx python3 python3-flask python3-requests \
         openssl curl ca-certificates \
         || die "系统依赖安装失败"
+    # WireGuard 依赖单独软安装：源里缺包只告警，不阻断防火墙主安装
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        wireguard-tools iproute2 >/dev/null 2>&1 \
+        || warn "WireGuard 依赖安装失败（wireguard-tools / iproute2，不影响防火墙主功能）"
     ok "系统依赖已就位"
     ensure_blinker
 }

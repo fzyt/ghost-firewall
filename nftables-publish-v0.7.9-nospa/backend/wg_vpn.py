@@ -22,6 +22,7 @@ WG_IFACE_RE = re.compile(r'^wg[0-9]{1,2}$')
 _HOST_LABEL_RE = re.compile(
     r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
 _HANDSHAKE_ONLINE_SECONDS = 180
+IP_FORWARD_PATH = '/proc/sys/net/ipv4/ip_forward'
 
 DEFAULT_WG_CONFIG = {
     'enabled': False,
@@ -717,6 +718,25 @@ def _run_checked(runner, cmd, input_text=None):
     return out
 
 
+def _has_enabled_peer(wg_cfg):
+    peers = wg_cfg.get('peers') if isinstance(wg_cfg, dict) else None
+    if not isinstance(peers, list):
+        return False
+    return any(isinstance(peer, dict) and peer.get('enabled', True)
+               and str(peer.get('public_key') or '').strip()
+               for peer in peers)
+
+
+def _enable_ip_forward():
+    """Linux 云主机启用 IPv4 转发；写失败只告警，不中断接口应用。"""
+    try:
+        with open(IP_FORWARD_PATH, 'w', encoding='ascii') as f:
+            f.write('1\n')
+    except OSError as e:
+        print('[WARN] 启用 IPv4 转发失败（不影响 WireGuard 接口）: %s' % e,
+              flush=True)
+
+
 def apply_interface(wg_cfg, secrets, runner=None):
     """启用时拉起/热更新 WireGuard 接口；禁用时安全删除接口。"""
     cfg = wg_cfg if isinstance(wg_cfg, dict) else {}
@@ -757,8 +777,29 @@ def apply_interface(wg_cfg, secrets, runner=None):
     _run_checked(runner, ['ip', 'addr', 'replace', address, 'dev', iface])
     _run_checked(runner, ['ip', 'link', 'set', 'dev', iface,
                           'mtu', str(mtu), 'up'])
+    if platform_mode.is_linux_server() and _has_enabled_peer(cfg):
+        _enable_ip_forward()
     return {'applied': True, 'enabled': True, 'interface': iface,
             'created': created}
+
+
+def restore_interface_if_enabled(config, secret_path=None):
+    """开机后幂等拉起已启用的 WireGuard 接口；任何异常都不外抛。"""
+    try:
+        wg_cfg = merge_wg_config(config)
+        if not wg_cfg.get('enabled'):
+            return {'restored': False, 'reason': 'disabled'}
+        if not detect_wg_env(config).get('ready'):
+            return {'restored': False, 'reason': 'environment_not_ready'}
+        secrets = load_wg_secrets(secret_path)
+        if not str(secrets.get('server_private_key') or '').strip():
+            return {'restored': False, 'reason': 'missing_server_key'}
+        res = apply_interface(wg_cfg, secrets)
+        return {'restored': True,
+                'interface': res.get('interface', wg_cfg.get('interface')),
+                'applied': res}
+    except Exception as e:
+        return {'restored': False, 'reason': 'error', 'error': str(e)}
 
 
 def _safe_int(value):

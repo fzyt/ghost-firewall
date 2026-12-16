@@ -1009,6 +1009,22 @@ phase_verify() {
         CHECK_FAILURES+=("knock_notify.py 没到位（本地或设备上缺这个文件）")
     fi
 
+    # WireGuard / 离线二维码 / SPA / 平台判定模块同样必须逐个比 md5 到位。
+    local _extra_mod _extra_real _extra_md5_local _extra_md5_real
+    for _extra_mod in wg_vpn.py qr_svg.py spa_fwknop.py platform_mode.py; do
+        _extra_real="$APP_DIR/backend/$_extra_mod"
+        _extra_md5_local="$(md5sum "$SRC/backend/$_extra_mod" 2>/dev/null | cut -d' ' -f1 || true)"
+        _extra_md5_real="$(rssh "md5sum '$_extra_real' 2>/dev/null | cut -d' ' -f1" || true)"
+        if [ -n "$_extra_md5_local" ] && [ -n "$_extra_md5_real" ]; then
+            check_eq "设备上的 $_extra_mod 与本地一致" \
+                     "$_extra_md5_local" "$_extra_md5_real"
+        else
+            err "取不到 $_extra_mod 的 md5（本地或设备上缺这个文件）"
+            FAILED_CHECKS=$((FAILED_CHECKS + 1))
+            CHECK_FAILURES+=("$_extra_mod 没到位（本地或设备上缺这个文件）")
+        fi
+    done
+
     # 全新安装的初始状态：还没设密码（第一次打开面板时设置）
     if [ "$MODE" = "fresh" ]; then
         # ⚠️ password_set 在**面板**的 /api/auth/status 里（backend/app.py:9539），

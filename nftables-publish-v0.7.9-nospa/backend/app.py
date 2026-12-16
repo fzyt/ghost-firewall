@@ -17582,6 +17582,16 @@ def _start_servers():
     except Exception as e:
         print(f'[WARN] 启动 SPA 监听线程失败（不影响面板）: {type(e).__name__}: {e}', flush=True)
 
+    # 开机/重启后幂等恢复已启用的 WireGuard 接口；失败只告警，不影响面板启动。
+    try:
+        _wg_restore = wg_vpn.restore_interface_if_enabled(load_config())
+        if _wg_restore.get('restored'):
+            print(f" * WireGuard     : 已自动拉起 {_wg_restore.get('interface', 'wg0')}", flush=True)
+        elif _wg_restore.get('reason') == 'error':
+            print(f"[WARN] 恢复 WireGuard 接口失败（不影响启动）: {_wg_restore.get('error')}", flush=True)
+    except Exception as e:
+        print(f'[WARN] 恢复 WireGuard 接口异常（不影响启动）: {type(e).__name__}: {e}', flush=True)
+
     try:
         https_server.serve_forever()
     except KeyboardInterrupt:

@@ -1431,6 +1431,9 @@ install_deps() {
         openssl-util socat \
         ca-certificates
 
+    # WireGuard 依赖：放 wget-ssl 之前；个别固件源缺包只警告，不阻断防火墙主安装
+    pkg_install kmod-wireguard wireguard-tools
+
     # wget-ssl 单独放最后（理由见上）
     pkg_install wget-ssl
 

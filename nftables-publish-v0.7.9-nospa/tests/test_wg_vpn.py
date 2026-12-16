@@ -788,6 +788,142 @@ check("禁用时接口不存在不算错（不调用 del）",
       _res5["applied"] and not _res5["removed"]
       and not any(c[:3] == ["ip", "link", "del"] for c in _r5.calls))
 
+# -- restore_interface_if_enabled 与 Linux ip_forward --
+_restore_sec_path = os.path.join(APP_TD, "wg-restore-secrets.json")
+wg_vpn.save_wg_secrets(_KEYS, _restore_sec_path)
+_restore_cfg = {"wg_vpn": _WG_CFG}
+_orig_detect_wg_env = wg_vpn.detect_wg_env
+_orig_apply_iface = wg_vpn.apply_interface
+
+
+def _restore_fake_apply(cfg, sec, runner=None):
+    _restore_calls.append((dict(cfg), sec))
+    return {"applied": True, "enabled": True,
+            "interface": cfg.get("interface", "wg0"), "created": False}
+
+
+_restore_calls = []
+wg_vpn.detect_wg_env = lambda config=None, which=None: {"ready": True}
+wg_vpn.apply_interface = _restore_fake_apply
+try:
+    _rr_on1 = wg_vpn.restore_interface_if_enabled(_restore_cfg,
+                                                   _restore_sec_path)
+    _rr_on2 = wg_vpn.restore_interface_if_enabled(_restore_cfg,
+                                                   _restore_sec_path)
+finally:
+    wg_vpn.detect_wg_env = _orig_detect_wg_env
+    wg_vpn.apply_interface = _orig_apply_iface
+check("restore_interface_if_enabled 启用时自动幂等拉起接口并加载全部 peer",
+      _rr_on1.get("restored") is True and _rr_on2.get("restored") is True
+      and _rr_on1.get("interface") == "wg0"
+      and len(_restore_calls) == 2
+      and all(c[0].get("enabled") is True for c in _restore_calls)
+      and all(c[1].get("server_private_key") == _KEYS["server_private_key"]
+              for c in _restore_calls),
+      "res=%r calls=%d" % (_rr_on1, len(_restore_calls)))
+
+_restore_calls = []
+wg_vpn.detect_wg_env = lambda config=None, which=None: {"ready": True}
+wg_vpn.apply_interface = _restore_fake_apply
+try:
+    _rr_off = wg_vpn.restore_interface_if_enabled(
+        {"wg_vpn": dict(_WG_CFG, enabled=False)}, _restore_sec_path)
+finally:
+    wg_vpn.detect_wg_env = _orig_detect_wg_env
+    wg_vpn.apply_interface = _orig_apply_iface
+check("restore_interface_if_enabled 未启用时跳过（不调用 apply_interface）",
+      _rr_off.get("restored") is False
+      and _rr_off.get("reason") == "disabled" and _restore_calls == [])
+
+_restore_calls = []
+wg_vpn.detect_wg_env = lambda config=None, which=None: {"ready": True}
+wg_vpn.apply_interface = _restore_fake_apply
+try:
+    _rr_nokey = wg_vpn.restore_interface_if_enabled(
+        _restore_cfg, os.path.join(APP_TD, "wg-restore-missing.json"))
+finally:
+    wg_vpn.detect_wg_env = _orig_detect_wg_env
+    wg_vpn.apply_interface = _orig_apply_iface
+check("restore_interface_if_enabled 缺服务端私钥时跳过",
+      _rr_nokey.get("restored") is False
+      and _rr_nokey.get("reason") == "missing_server_key"
+      and _restore_calls == [])
+
+_restore_calls = []
+wg_vpn.detect_wg_env = (lambda config=None, which=None:
+                        {"ready": False, "wg_installed": False})
+wg_vpn.apply_interface = _restore_fake_apply
+try:
+    _rr_notool = wg_vpn.restore_interface_if_enabled(_restore_cfg,
+                                                     _restore_sec_path)
+finally:
+    wg_vpn.detect_wg_env = _orig_detect_wg_env
+    wg_vpn.apply_interface = _orig_apply_iface
+check("restore_interface_if_enabled 缺 wg 工具时跳过",
+      _rr_notool.get("restored") is False
+      and _rr_notool.get("reason") == "environment_not_ready"
+      and _restore_calls == [])
+
+
+def _restore_boom_apply(cfg, sec, runner=None):
+    raise wg_vpn.WgError("boom-apply")
+
+
+wg_vpn.detect_wg_env = lambda config=None, which=None: {"ready": True}
+wg_vpn.apply_interface = _restore_boom_apply
+try:
+    _rr_err = wg_vpn.restore_interface_if_enabled(_restore_cfg,
+                                                  _restore_sec_path)
+finally:
+    wg_vpn.detect_wg_env = _orig_detect_wg_env
+    wg_vpn.apply_interface = _orig_apply_iface
+check("restore_interface_if_enabled 应用异常时兜底返回错误不崩",
+      _rr_err.get("restored") is False
+      and _rr_err.get("reason") == "error"
+      and "boom-apply" in _rr_err.get("error", ""))
+
+# Linux 云主机启用 IPv4 转发；OpenWrt 不动，写失败不中断接口应用
+_ipf_file = os.path.join(APP_TD, "ip_forward")
+with open(_ipf_file, "w", encoding="ascii") as _f:
+    _f.write("0\n")
+_orig_ipf_path = wg_vpn.IP_FORWARD_PATH
+_orig_is_linux = platform_mode.is_linux_server
+try:
+    wg_vpn.IP_FORWARD_PATH = _ipf_file
+    platform_mode.is_linux_server = lambda config=None: True
+    _res_lin = wg_vpn.apply_interface(_WG_CFG, _KEYS,
+                                      runner=_Runner(show_rc=1))
+    with open(_ipf_file, encoding="ascii") as _f:
+        _ipf_linux = _f.read()
+    with open(_ipf_file, "w", encoding="ascii") as _f:
+        _f.write("0\n")
+    platform_mode.is_linux_server = lambda config=None: False
+    _res_ow = wg_vpn.apply_interface(_WG_CFG, _KEYS,
+                                     runner=_Runner(show_rc=1))
+    with open(_ipf_file, encoding="ascii") as _f:
+        _ipf_openwrt = _f.read()
+    platform_mode.is_linux_server = lambda config=None: True
+    _res_nopeer = wg_vpn.apply_interface(
+        dict(_WG_CFG, peers=[_peer3]), _KEYS, runner=_Runner(show_rc=1))
+    with open(_ipf_file, encoding="ascii") as _f:
+        _ipf_nopeer = _f.read()
+    wg_vpn.IP_FORWARD_PATH = os.path.join(APP_TD, "no-such-dir", "ip_forward")
+    _res_ipfail = wg_vpn.apply_interface(_WG_CFG, _KEYS,
+                                         runner=_Runner(show_rc=1))
+finally:
+    wg_vpn.IP_FORWARD_PATH = _orig_ipf_path
+    platform_mode.is_linux_server = _orig_is_linux
+check("Linux 云主机启用接口且有启用 peer 时写入 ip_forward=1",
+      _res_lin.get("applied") is True and _ipf_linux.strip() == "1",
+      "value=%r" % _ipf_linux)
+check("OpenWrt 或无启用 peer 时不修改 ip_forward",
+      _res_ow.get("applied") is True and _ipf_openwrt.strip() == "0"
+      and _res_nopeer.get("applied") is True
+      and _ipf_nopeer.strip() == "0",
+      "openwrt=%r nopeer=%r" % (_ipf_openwrt, _ipf_nopeer))
+check("写 ip_forward 失败只告警，不中断接口应用",
+      _res_ipfail.get("applied") is True)
+
 _orig_plat_env = os.environ.pop(platform_mode.PLATFORM_ENV, None)
 try:
     _env1 = wg_vpn.detect_wg_env({"platform": "openwrt"},
