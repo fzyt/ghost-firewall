@@ -61,7 +61,8 @@ print('=' * 74)
 # ── 0. 字段归属 ────────────────────────────────────────────────────────
 sec('0. 网关配置块的字段归属是单一来源')
 GW_OWNED = {'gateway_enabled', 'gateway_port', 'auth_api_port',
-            'auth_session_timeout', 'auth_absolute_timeout', 'auth_lan_bypass'}
+            'auth_session_timeout', 'auth_absolute_timeout', 'auth_lan_bypass',
+            'gateway_reject_direct_ip', 'gateway_domain'}
 check('GATEWAY_OWNED_CONFIG_KEYS 覆盖整块网关字段',
       set(mod.GATEWAY_OWNED_CONFIG_KEYS) == GW_OWNED,
       f'实际={sorted(mod.GATEWAY_OWNED_CONFIG_KEYS)}')
@@ -169,6 +170,8 @@ try:
         'auth_session_timeout': 60,
         'auth_absolute_timeout': 60,
         'auth_lan_bypass': True,
+        'gateway_reject_direct_ip': True,
+        'gateway_domain': 'gw.evil.example',
         # 以及 GET 多给的只读视图
         'success': True,
         'luci_actual': True,
@@ -206,6 +209,12 @@ try:
     check('磁盘上 auth_lan_bypass 没被改',
           disk.get('auth_lan_bypass') is False,
           f'实际={disk.get("auth_lan_bypass")!r}')
+    check('磁盘上 gateway_reject_direct_ip 没被改',
+          disk.get('gateway_reject_direct_ip') is False,
+          f'实际={disk.get("gateway_reject_direct_ip")!r}')
+    check('磁盘上 gateway_domain 没被改',
+          disk.get('gateway_domain') == '',
+          f'实际={disk.get("gateway_domain")!r}')
     # READONLY_CONFIG_KEYS 里有两类东西，不能一把尺子量：
     #
     #   ① **视图类**（success / luci_actual / luci_ports_listening /

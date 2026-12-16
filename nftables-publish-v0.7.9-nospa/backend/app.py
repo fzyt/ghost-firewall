@@ -1101,6 +1101,11 @@ DEFAULT_CONFIG = {
     # ⚠️ 只改**缺省值**；配置里已经写了这个键的机器行为不变
     #   （存量配置里存的是 True 就还是 True —— 那是管理员自己选过的）。
     "auth_lan_bypass": False,
+    # 禁止 IP / 未知域名直连：开启后 nginx 用 default_server + ssl_reject_handshake
+    # 在 TLS 握手阶段拒绝直连 IP 与未知域名；默认关，存量配置行为不变。
+    "gateway_reject_direct_ip": False,
+    # 网关主域名（如 gw.example.com）。仅当开关开启时强制要求合法非空。
+    "gateway_domain": "",
     # ── v0.8.1 新增：LuCI 80/443 开关 ─────────────────────────────────
     # 80/443 属于 OpenWrt 自带的 LuCI（nginx._lan / nginx._redirect2ssl），
     # 不是本项目的反代（本项目在 8443）。个人宽带用不上 LuCI，默认关掉，
@@ -2287,6 +2292,61 @@ def validate_config(cfg):
             wg_vpn.validate_wg_config(cfg['wg_vpn'], cfg)
         except wg_vpn.WgError as e:
             errs.append(f"wg_vpn 配置非法: {e}")
+
+    # ------------------------------------------------------------------
+    # 认证网关主域名与「禁止 IP / 未知域名直连」
+    #
+    # 这两个键与 gateway_enabled 互相独立：即使网关当前没开，也要拦住
+    # 非法值 / 与服务域名冲突的值，避免用户先配好开关、之后启用网关时
+    # 才在 nginx 里炸出 conflicting server name。
+    # ------------------------------------------------------------------
+    reject_raw = cfg.get('gateway_reject_direct_ip')
+    if 'gateway_reject_direct_ip' in cfg and not isinstance(reject_raw, bool):
+        errs.append(
+            f"gateway_reject_direct_ip 必须是布尔 true/false，实际收到 "
+            f"{type(reject_raw).__name__}: {reject_raw!r}"
+        )
+    reject_direct_active = reject_raw is True
+
+    gateway_domain_clean = ''
+    gateway_domain_valid = True
+    if 'gateway_domain' in cfg:
+        gd_raw = cfg.get('gateway_domain')
+        if not isinstance(gd_raw, str):
+            errs.append(
+                f"gateway_domain 必须是字符串，实际收到 "
+                f"{type(gd_raw).__name__}: {gd_raw!r}"
+            )
+            gateway_domain_valid = False
+        else:
+            try:
+                gateway_domain_clean = _sanitize_gateway_domain(gd_raw)
+            except ValueError as e:
+                errs.append(f"gateway_domain 非法: {e}")
+                gateway_domain_valid = False
+
+    if gateway_domain_valid and gateway_domain_clean:
+        rp_gd = cfg.get('reverse_proxy')
+        gd_rules = rp_gd.get('rules') if isinstance(rp_gd, dict) else None
+        if isinstance(gd_rules, list):
+            for i, r in enumerate(gd_rules, 1):
+                if not isinstance(r, dict) or not r.get('enabled'):
+                    continue
+                other_host = _safe_rp_host(r.get('host', '') or '')
+                if other_host and other_host.lower() == gateway_domain_clean.lower():
+                    errs.append(
+                        f"gateway_domain {gateway_domain_clean!r} 与已启用服务 "
+                        f"reverse_proxy.rules[{i}] 的域名 {other_host!r} 冲突："
+                        f"网关主域名不能与子服务域名同名，否则 nginx 会出现 "
+                        f"conflicting server name 并覆盖该服务入口"
+                    )
+                    break
+
+    if reject_direct_active and gateway_domain_valid and not gateway_domain_clean:
+        errs.append(
+            "gateway_reject_direct_ip=True 时必须填写合法的 gateway_domain"
+            "（否则开启后 IP 与未知域名都会被拒绝，网关门户无法访问）"
+        )
 
     if cfg.get('gateway_enabled'):
         gw_port = cfg.get('gateway_port', 8443)
@@ -10664,6 +10724,54 @@ def _safe_rp_host(raw):
         return ""
 
 
+def _sanitize_gateway_domain(raw):
+    """校验认证网关主域名，返回规范化结果（空串表示未填写）。
+
+    先复用 _sanitize_rp_host 做通用主机名净化；在此基础上额外拒绝：
+      · IP 字面量（IPv4 / IPv6）以及末段纯数字的变形写法（127.1 / 192.168.1）
+      · 保留名 localhost（含 *.localhost）与下划线
+      · 不含点号的单段主机名（网关主域名必须是可解析的 FQDN 形式）
+    非法抛 ValueError（写入路径转成 400）。
+    """
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"网关主域名必须是字符串: {raw!r}")
+    h = _sanitize_rp_host(raw)
+    if not h:
+        return ""
+    if "_" in h:
+        raise ValueError(f"网关主域名不能包含下划线: {raw}")
+    if h == "localhost" or h.endswith(".localhost"):
+        raise ValueError(f"网关主域名不能是保留名 localhost: {raw}")
+    is_ip = False
+    try:
+        ipaddress.ip_address(h)
+        is_ip = True
+    except ValueError:
+        pass
+    if is_ip:
+        raise ValueError(f"网关主域名不能是 IP 地址: {raw}")
+    if "." not in h:
+        raise ValueError(f"网关主域名必须包含点号（如 gw.example.com）: {raw}")
+    tld = h.rsplit(".", 1)[1]
+    if tld.isdigit():
+        raise ValueError(f"网关主域名末段不能为纯数字（疑似变形 IP）: {raw}")
+    return h
+
+
+def _safe_gateway_domain(raw):
+    """_sanitize_gateway_domain 的不抛异常版本：非法值一律当空。
+
+    读落盘配置 / 生成 nginx 配置时遇到脏值按「未开启域名限制」降级，
+    写入路径仍然用会抛的版本，让用户当场看到错误。
+    """
+    try:
+        return _sanitize_gateway_domain(raw)
+    except (ValueError, AttributeError, TypeError):
+        return ""
+
+
 def _rp_default_cert_entry(config):
     """取当前默认证书条目；没有设默认证书返回 None。"""
     rp = config.get("reverse_proxy")
@@ -11819,6 +11927,9 @@ GATEWAY_OWNED_CONFIG_KEYS = frozenset({
     'auth_api_port',
     'auth_session_timeout',
     'auth_absolute_timeout',
+    # 禁止 IP / 未知域名直连与网关主域名同属网关配置块，只认本端点下发。
+    'gateway_reject_direct_ip',
+    'gateway_domain',
     'auth_lan_bypass',
 })
 
@@ -13130,6 +13241,10 @@ def _generate_gateway_nginx_conf(config):
     L.append("# 请勿手动修改 —— 面板会在保存配置时重新生成本文件")
     L.append("")
 
+    gw_domain = _safe_gateway_domain(config.get("gateway_domain", "") or "")
+    reject_direct = (config.get("gateway_reject_direct_ip") is True
+                     and bool(gw_domain))
+
     # 访问日志：现状是项目生成的 nginx conf 里一条 access_log 都没有，
     # 设备识别、审计、异常检测全都依赖这一条，是整个方案的地基。
     # 记 $uri 而不是 $request_uri：后者带查询串，容易把敏感参数写进日志。
@@ -13140,7 +13255,21 @@ def _generate_gateway_nginx_conf(config):
     L.append("                'auth_user=\"$auth_user\" auth_dev=\"$auth_device\"';")
     L.append("")
 
+    if reject_direct:
+        L.append("# ==== 禁止 IP 直连与未知域名（TLS 握手级拒绝，不下发证书） ====")
+        L.append("server {")
+        L.append(f"    listen {port} ssl default_server;")
+        L.append(f"    listen [::]:{port} ssl default_server;")
+        L.append("    server_name _;")
+        L.append("    server_tokens off;")
+        L.append("    ssl_reject_handshake on;")
+        L.append("    return 444;")
+        L.append("}")
+        L.append("")
+
     L.append("server {")
+    if reject_direct:
+        L.append(f"    server_name {gw_domain};")
     _nginx_server_preamble(L, port, cert_path, key_path, tls_protos)
     _nginx_auth_locations(L, api_port)
 
@@ -13937,6 +14066,16 @@ def gateway_status():
                   'port_listening': False, 'enabled': False,
                   'error': f'{type(e).__name__}: {e}'[:120]}
 
+    gw_enabled = bool(config.get("gateway_enabled"))
+    gw_domain = _safe_gateway_domain(config.get("gateway_domain", "") or "")
+    reject_direct_ip = config.get("gateway_reject_direct_ip") is True
+    if gw_enabled and reject_direct_ip and gw_domain:
+        public_url = f"https://{gw_domain}:{gw_port}/"
+    elif gw_enabled:
+        public_url = f"https://<你的域名或公网IP>:{gw_port}/"
+    else:
+        public_url = None
+
     return jsonify({
         "success": True,
         "data": {
@@ -13949,7 +14088,7 @@ def gateway_status():
             "auth_api_port": api_port,
             "auth_alive": auth_alive,
             "auth_error": auth_msg,
-            "public_url": f"https://<你的域名或公网IP>:{gw_port}/" if config.get("gateway_enabled") else None,
+            "public_url": public_url,
             "session_timeout": _int_or(config.get("auth_session_timeout"), 1800),
             # 兜底值必须和 DEFAULT_CONFIG 一致，否则配置缺这个键时
             # 面板会向用户显示「绝对上限 0（不启用）」而实际生效的是 43200。
@@ -13959,6 +14098,10 @@ def gateway_status():
             # 原来这里是 True、DEFAULT_CONFIG 里也是 True，但网关那边
             # 的缺省是 False ⇒ 三处不一致 ⇒ 界面显示与实际生效对不上）。
             "lan_bypass": bool(config.get("auth_lan_bypass", False)),
+            "reject_direct_ip": reject_direct_ip,
+            "gateway_domain": gw_domain,
+            # 仅供前端输入框占位提示，来自默认证书 SAN / base_domain 推导。
+            "suggested_base_domain": _rp_base_domain(config),
             "services": [
                 {
                     "name": str(r.get("name") or p.lstrip("/"))[:64],
@@ -14011,6 +14154,15 @@ def gateway_set_config():
             return jsonify({"success": False, "message": f"{k} 类型非法: {v!r}"}), 400
         if not isinstance(v, (bool, int, float, str, type(None), list, dict)):
             return jsonify({"success": False, "message": f"{k} 类型非法: {type(v).__name__}"}), 400
+        if k == "gateway_reject_direct_ip" and not isinstance(v, bool):
+            return jsonify({
+                "success": False,
+                "message": f"gateway_reject_direct_ip 类型非法: {v!r}（必须是布尔 true/false）",
+            }), 400
+        if k == "gateway_domain" and isinstance(v, str):
+            v = v.strip().lower()
+            if v.endswith("."):
+                v = v[:-1]
         new_cfg[k] = v
         changed.append(k)
 
@@ -14089,6 +14241,14 @@ def gateway_set_config():
             f"来自 {subnet} 的设备访问 {new_cfg.get('gateway_port')} 端口无需登录，"
             f"可直接使用所有已开放的服务。如果这台路由器对外来访客网络开放"
             f"（访客 Wi-Fi 等），请在本页面关闭「LAN 内免登录」。")
+    _gw_domain_notice = _safe_gateway_domain(new_cfg.get("gateway_domain", "") or "")
+    if (new_cfg.get("gateway_enabled") is True
+            and new_cfg.get("gateway_reject_direct_ip") is True
+            and _gw_domain_notice):
+        _gw_port_notice = _safe_port(new_cfg.get("gateway_port"), 8443)
+        _notices.append(
+            f"已开启「禁止 IP / 未知域名直连」：请通过 https://{_gw_domain_notice}:{_gw_port_notice}/ 访问网关，"
+            f"并确认 DNS 解析与证书覆盖该域名（局域网 5443 面板不受影响）。")
     warning = "；".join(_notices) if _notices else None
 
     return jsonify({"success": True,

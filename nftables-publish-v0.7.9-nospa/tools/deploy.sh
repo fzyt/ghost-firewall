@@ -841,10 +841,12 @@ phase_verify() {
 
     # 端口一律**从配置里读**，不写死 —— 用户改过 gateway_port / auth_api_port
     # 的话，写死的检查会对着一个没人监听的端口要结果。
-    local gw_on auth_port_cfg
+    local gw_on auth_port_cfg gw_reject_cfg gw_domain_cfg
     gw_on="$(rssh "jsonfilter -i '$CFG_DIR/nftables-web-config.json' -e '@.gateway_enabled' 2>/dev/null" || true)"
     gw_port_cfg="$(rssh "jsonfilter -i '$CFG_DIR/nftables-web-config.json' -e '@.gateway_port' 2>/dev/null" || true)"
     auth_port_cfg="$(rssh "jsonfilter -i '$CFG_DIR/nftables-web-config.json' -e '@.auth_api_port' 2>/dev/null" || true)"
+    gw_reject_cfg="$(rssh "jsonfilter -i '$CFG_DIR/nftables-web-config.json' -e '@.gateway_reject_direct_ip' 2>/dev/null" || true)"
+    gw_domain_cfg="$(rssh "jsonfilter -i '$CFG_DIR/nftables-web-config.json' -e '@.gateway_domain' 2>/dev/null" || true)"
     [ -n "$gw_port_cfg" ] || gw_port_cfg="$GW_PORT"
     GW_PORT_CFG="$gw_port_cfg"
     [ -n "$auth_port_cfg" ] || auth_port_cfg="$AUTH_PORT"
@@ -876,12 +878,19 @@ phase_verify() {
     # 如果无条件要求 8443 在听，一次**成功的**全新安装会被自己的自检
     # 判成失败，然后（在没有备份的全新路径上）以退出码 1 结束 ——
     # 用户看到的是「部署失败」，实际部署是好的。这个坑必须在重置前修掉。
-    local gcode acode
+    local gcode acode sni_code ip_code
     if [ "$gw_on" = "1" ] || [ "$gw_on" = "true" ]; then
         g_listen="$(rssh "netstat -tln 2>/dev/null | grep -c ':${gw_port_cfg} '" || true)"
         check_eq "网关端口 ${gw_port_cfg} 在监听（nginx）" "yes" "$(count_to_yes "$g_listen")"
-        gcode="$(rssh "curl -sk -o /dev/null -w '%{http_code}' --max-time 8 https://127.0.0.1:${gw_port_cfg}/" || true)"
-        check_eq "网关 HTTPS 返回 200" "200" "$gcode"
+        if [ -n "$gw_domain_cfg" ] && { [ "$gw_reject_cfg" = "true" ] || [ "$gw_reject_cfg" = "1" ]; }; then
+            sni_code="$(rssh "curl -sk --resolve '${gw_domain_cfg}:${gw_port_cfg}:127.0.0.1' -o /dev/null -w '%{http_code}' --max-time 8 'https://${gw_domain_cfg}:${gw_port_cfg}/'" || true)"
+            check_eq "网关合法域名入口 HTTPS 返回 200" "200" "$sni_code"
+            ip_code="$(rssh "curl -sk -o /dev/null -w '%{http_code}' --max-time 8 https://127.0.0.1:${gw_port_cfg}/" || true)"
+            check_eq "网关 IP 直连被 TLS 握手拒绝（返回 000）" "000" "$ip_code"
+        else
+            gcode="$(rssh "curl -sk -o /dev/null -w '%{http_code}' --max-time 8 https://127.0.0.1:${gw_port_cfg}/" || true)"
+            check_eq "网关 HTTPS 返回 200" "200" "$gcode"
+        fi
     else
         warn "公网入口未启用（gateway_enabled=${gw_on:-未设置}）—— 跳过 ${gw_port_cfg} 端口的检查"
         warn "  全新安装默认关闭公网入口，需要在面板里启用并配置反代规则后才会有 ${gw_port_cfg}"

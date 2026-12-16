@@ -3576,6 +3576,27 @@
               </span>
             </label>
 
+            <label class="flex items-start gap-3 cursor-pointer">
+              <input type="checkbox" x-model="gw.gateway_reject_direct_ip"
+                     :disabled="!gwLoaded || gwSaving" class="mt-1">
+              <span>
+                <span class="block text-sm font-medium">禁止 IP / 未知域名直连（仅允许已配置域名访问）</span>
+                <span class="text-xs text-gray-400">
+                  TLS 握手级拒绝：用 IP 直连或未知域名访问会在握手阶段被断开，不下发证书、不暴露证书域名。
+                  开启前需填写网关主域名，并确认 DNS 解析与证书覆盖该域名；局域网 5443 面板不受影响。
+                </span>
+              </span>
+            </label>
+
+            <div>
+              <label class="block text-sm font-medium mb-1">网关主域名</label>
+              <input type="text" x-model="gw.gateway_domain"
+                :placeholder="gw.suggested_base_domain ? ('gw.' + gw.suggested_base_domain) : 'gw.example.com'"
+                :disabled="!gwLoaded || gwSaving"
+                maxlength="253" class="w-full nf-mono">
+              <p class="text-xs text-gray-400 mt-1">仅允许该域名以及各服务自己的访问域名通过 TLS 握手，例如 gw.example.com</p>
+            </div>
+
             <div class="nf-status-line" x-show="gwStatus" x-cloak>
               <span class="text-xs text-gray-400">当前状态：</span>
               <span x-text="gwStatus"></span>

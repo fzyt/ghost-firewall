@@ -478,6 +478,9 @@ function app() {
       auth_session_timeout: 1800,
       auth_absolute_timeout: 0,
       auth_lan_bypass: true,
+      gateway_reject_direct_ip: false,
+      gateway_domain: '',
+      suggested_base_domain: '',
     },
     gwLoaded: false,
     gwActual: null,       // 服务端报的实际状态，null = 还没读到
@@ -3315,11 +3318,17 @@ function app() {
         const sess = pick('session_timeout', 'auth_session_timeout');
         const abs = pick('absolute_timeout', 'auth_absolute_timeout');
         const bypass = pick('lan_bypass', 'auth_lan_bypass');
+        const rejectDirect = pick('reject_direct_ip', 'gateway_reject_direct_ip');
+        const gwDomain = pick('gateway_domain');
+        const suggestedBase = pick('suggested_base_domain');
         if (enabled !== undefined) this.gw.gateway_enabled = !!enabled;
         if (g.gateway_port) this.gw.gateway_port = g.gateway_port;
         if (sess !== undefined) this.gw.auth_session_timeout = sess;
         if (abs !== undefined) this.gw.auth_absolute_timeout = abs;
         if (bypass !== undefined) this.gw.auth_lan_bypass = !!bypass;
+        if (rejectDirect !== undefined) this.gw.gateway_reject_direct_ip = rejectDirect === true;
+        if (gwDomain !== undefined) this.gw.gateway_domain = String(gwDomain || '');
+        if (suggestedBase !== undefined) this.gw.suggested_base_domain = String(suggestedBase || '');
         // 表单现在反映的是服务端值，才允许提交
         this.gwLoaded = true;
         this.gwActual = g.actual || null;
@@ -3329,6 +3338,9 @@ function app() {
         this.gwStatus = `${enabled ? '已启用' : '已关闭'}`
           + ` · 端口 ${g.gateway_port || '-'}`
           + ` · 已接入服务 ${n} 条`
+          + (this.gw.gateway_reject_direct_ip
+              ? ` · 禁止 IP 直连（${this.gw.gateway_domain || '未填主域名'}）`
+              : '')
           + (g.auth_alive ? ' · 认证服务运行中' : ' · ⚠️ 认证服务未响应')
           // 「已启用」+「端口没人听」= 面板正在骗人。.224 实测就是这个组合，
           // 网关 conf 文件早没了，界面还绿着。
@@ -3344,6 +3356,11 @@ function app() {
     async saveGatewayConfig() {
       if (!this.gwLoaded) {
         this.showToast('网关状态还没加载完成，刷新状态后再保存', 'error');
+        return;
+      }
+      const gwDomain = String(this.gw.gateway_domain || '').trim();
+      if (this.gw.gateway_reject_direct_ip && !gwDomain) {
+        this.showToast('开启「禁止 IP / 未知域名直连」时必须填写网关主域名', 'error');
         return;
       }
       // 关闭网关 = 摘掉本项目唯一的公网入口，且这个操作**不可逆**：
@@ -3387,6 +3404,8 @@ function app() {
           auth_session_timeout: parseInt(this.gw.auth_session_timeout, 10) || 0,
           auth_absolute_timeout: parseInt(this.gw.auth_absolute_timeout, 10) || 0,
           auth_lan_bypass: !!this.gw.auth_lan_bypass,
+          gateway_reject_direct_ip: !!this.gw.gateway_reject_direct_ip,
+          gateway_domain: gwDomain,
         };
         const r = await api.post('/api/gateway/config', payload);
         // 后端也会独立判一次（覆盖 API 客户端与这条 confirm 被绕过的路径），
