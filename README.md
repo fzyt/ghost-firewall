@@ -1,7 +1,7 @@
 # Ghost Firewall
 
 > 跑在 OpenWrt 路由器与 Debian / Ubuntu 云主机上的 **nftables 防火墙 Web 管理面板**
-> 规则管理 · 端口敲门 / SPA · 端口转发 · DDNS · **带认证的反向代理网关**
+> 规则管理 · 端口敲门 / SPA · **WireGuard VPN** · 端口转发 · DDNS · **带认证的反向代理网关**
 
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](./LICENSE)
 [![OpenWrt](https://img.shields.io/badge/OpenWrt-24.10%20%7C%2025.x-00c875.svg)](https://openwrt.org/)
@@ -40,6 +40,7 @@ Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路�
 |------|------|
 | **认证网关** | 单端口汇聚所有服务，按路径前缀区分，公网访问需认证 |
 | **端口敲门与 SPA** | 自定义 4 端口敲门序列，支持 **TCP / UDP 协议自选**（TCP 仅匹配纯 SYN），敲对才把来源 IP 加进白名单；新增 **fwknop 2.6.11 原生兼容 SPA 单包授权**：AES-256-CBC + HMAC-SHA256、逐源限速、`/tmp` 持久化防重放、三档源 IP 校验（`source_only` / `strict_match` 双向绑定防 MITM 截包 / `packet_ip`）与停机隐身（屏蔽发往 WAN 的端口不可达 ICMP） |
+| **WireGuard VPN** | 极简 WireGuard 管理：一键初始化与新增 / 删改设备，纯 Python 离线 SVG 二维码零外链；支持 `direct` 直放与 `knock_required` 敲门 / SPA 双重隐身两种模式，`direct` 模式支持停机隐身；支持面板访问授权；`setup.sh` / `setup-linux.sh` 内置 WireGuard 依赖且开机自动拉起接口 |
 | **通知渠道** | 敲门成功与 SPA 授权支持 **SMTP 邮件 + Webhook** 独立开关；Webhook 支持钉钉 / 飞书 / 企微 / Bark / 通用 JSON，并可推送 **DDNS 更新通知**（可选隐藏公网 IP） |
 | **多平台支持** | OpenWrt 24.10（opkg）/ 25.x（apk），以及 **Debian / Ubuntu 云主机模式**：独立 `table inet ghost_fw` 不清 Docker 等宿主机规则，面板仅绑定 `127.0.0.1:5443` 经 SSH 隧道访问，安装时可选择放行 SSH 端口 |
 | **端口转发** | TCP / UDP 转发，IPv4 / IPv6 双栈 |
@@ -49,10 +50,10 @@ Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路�
 | **名单管理** | IP 黑白名单 |
 | **国外 IP 拦截** | 自动拦截境外 IP |
 | **DNS 设置** | 上游 DNS 配置、本地域名解析管理、DHCP 下发 DNS（Option 6）、LAN DNS 防绕过（拦截 / 透明劫持）及连通性测试；证书基础域名自动写入 dnsmasq |
-| **防火墙状态** | nftables 规则实时查看 |
+| **防火墙状态** | nftables 规则实时查看；首页默认状态页集成 WireGuard 在线设备总览与当前已建立连接（对端地址）列表 |
 | **日志管理** | 各类日志开关 + 环形缓冲上限 + 远程日志转发（logd） |
 | **系统日志** | 系统日志与认证审计合并为一条时间线，带设备指纹，可按级别 / 来源筛选，导出 CSV / JSON |
-| **网络接口** | PPPoE 拨号、路由器网关 IP 管理；多 LAN 口时提示先排除二层环路 |
+| **网络接口** | PPPoE 拨号、路由器网关 IP 管理；4 级 WAN 自动判定（自动识别 PPPoE / UCI WAN / 默认路由 / 非 LAN 物理口，兼容 DSA 硬路由、VLAN 子接口、USB 网卡、无线 WWAN，过滤虚拟干扰口与单网卡防误判），并与 PPPoE 开关自动联动；多 LAN 口时提示先排除二层环路 |
 
 更细的说明、踩坑记录和真机验证结论见
 **[项目本体 README](./nftables-publish-v0.7.9-nospa/README.md)**。
@@ -141,8 +142,8 @@ ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<服务器IP>
 ├── LICENSE                       # GPL-3.0
 ├── nftables-publish-v0.7.9-nospa/ # 项目本体
 │   ├── setup/
-│   │   ├── setup.sh              # 一键安装脚本（OpenWrt）
-│   │   ├── setup-linux.sh        # 一键安装脚本（Debian / Ubuntu 云主机）
+│   │   ├── setup.sh              # 一键安装脚本（OpenWrt，内置 WireGuard 依赖）
+│   │   ├── setup-linux.sh        # 一键安装脚本（Debian / Ubuntu 云主机，内置 WireGuard 依赖）
 │   │   ├── SETUP.md              # 装机细节与 OpenWrt 25.x 已知问题
 │   │   ├── vendor/               # 随包分发的 acme.sh 等第三方组件
 │   │   └── knock-*.sh|.py|.ps1   # 端口敲门客户端（LAN / WAN）
@@ -150,6 +151,9 @@ ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<服务器IP>
 │   │   ├── app.py                # 进程 A：管理面板（5443，仅 LAN）
 │   │   ├── auth_gateway.py       # 进程 B：认证 API（127.0.0.1）
 │   │   ├── template_engine.py    # 规则模板引擎
+│   │   ├── wg_vpn.py             # WireGuard 配置、密钥与内核接口管理
+│   │   ├── qr_svg.py             # 纯 Python 离线 SVG 二维码
+│   │   ├── wan_detect.py         # 4 级 WAN 接口自动判定
 │   │   └── nftables-web*.init    # 两个服务的 init 脚本
 │   ├── frontend/
 │   │   ├── index.html            # 面板前端（Alpine.js SPA）
@@ -159,7 +163,7 @@ ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<服务器IP>
 │   ├── tools/
 │   │   ├── deploy.sh             # 升级部署脚本（开发机执行，SSH 驱动设备）
 │   │   └── verify-fixes.sh       # 真机复验
-│   └── tests/                    # 90 个行为测试（test_*.py）+ 74 个变异脚本
+│   └── tests/                    # 92 个 Python 行为测试（test_*.py）+ 29 个前端测试（test_*.js）+ 76 个变异脚本
 ├── 04-文档/                      # 常见问题解决指南
 ├── 报告/                         # 安全审查报告、问题清单、真机测试记录
 └── *.md                          # 设计文档与历史审查 / 验收报告
@@ -187,7 +191,7 @@ ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<服务器IP>
 ```bash
 cd nftables-publish-v0.7.9-nospa
 
-# 全量回归（90 个行为测试 + 74 个变异脚本，零外部依赖）
+# 全量回归（92 个 Python 行为测试 + 29 个前端测试 + 76 个变异脚本，零外部依赖）
 bash tests/run_all.sh
 
 # 真浏览器 e2e（playwright-core + Chromium，装在仓库外）
@@ -229,6 +233,17 @@ bash tests/run-e2e.sh portal    # 认证门户全链路
   and export.
   Reverse-proxy path rewriting is **auto-detected when a rule is created** — no manual
   prefix or toggle to fill in.
+- **WireGuard VPN** — minimal WireGuard management: one-click initialization and device
+  add/edit/delete, pure-Python offline SVG QR codes with no external links, two modes
+  (`direct` and `knock_required` via knock/SPA dual stealth), outage stealth in `direct`
+  mode, and panel access authorization; `setup.sh` / `setup-linux.sh` include WireGuard
+  dependencies and start the interface automatically at boot.
+- **Firewall status integration** — the default home status page includes a WireGuard
+  online-device overview and a list of current established connections (peer addresses).
+- **4-level WAN detection** — automatically detects PPPoE / UCI WAN / default route /
+  non-LAN physical interface, compatible with DSA hardware routers, VLAN sub-interfaces,
+  USB NICs and wireless WWAN, filters virtual interfaces and avoids single-NIC
+  misdetection, and syncs automatically with the PPPoE switch.
 - **Platforms** — OpenWrt (24.10 / opkg or 25.x / apk) and Debian / Ubuntu cloud servers
   (dedicated `table inet ghost_fw` that leaves Docker rules intact; panel binds only to
   `127.0.0.1:5443` and is reached through an SSH tunnel; optional SSH port allowance).
