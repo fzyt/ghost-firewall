@@ -1617,7 +1617,7 @@ def health():
 #
 #   · 网关本机的认证服务（网关主域名入口）
 #       → 资源在 /auth/static/（白名单 + 认证接口同源）
-#   · 被网关按域名反代的门户实例（gw.example.com 这类入口）
+#   · 被网关按域名反代的门户实例（ces.example.com 这类入口）
 #       → 资源在那个实例自己的 /static/
 #       （网关 nginx 会把 /auth/static/ 抢到本机 8444，所以这一侧
 #         不能用 /auth/static/ 前缀）

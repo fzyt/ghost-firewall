@@ -39,13 +39,13 @@ APP_JS = open(os.path.join(ROOT, 'frontend', 'app.js'), encoding='utf-8').read()
 INDEX_HTML = open(os.path.join(ROOT, 'frontend', 'index.html'), encoding='utf-8').read()
 DEPLOY_SH = open(os.path.join(ROOT, 'tools', 'deploy.sh'), encoding='utf-8').read()
 
-BASELINE_SHA256 = '40a551a2c41e6dfb38ac1d68945f30e7a411bf068c7fcd48f49e6e29d81c0004'
+BASELINE_SHA256 = 'f544a1dd69f49a411af7b6ef9bc2ad5b9161be3fbd43a92c2409325bc367ccb2'
 
 
 def valid_rp_rule(**over):
     r = {
         'id': 'rp_001', 'name': 'Siyuan', 'enabled': True, 'path_prefix': '/siy',
-        'host': 'siyuan.example.com',
+        'host': 'siyuan.home.example',
         'target_address': '192.168.100.218:6807', 'target_protocol': 'http',
         'public_access': True, 'client_max_body_size': '1M',
         'api_path_prefix': '', 'rewrite_root_paths': False,
@@ -65,13 +65,13 @@ def baseline_cfg():
             'settings': {
                 'default_cert_id': 'cert_001',
                 'tls_min_version': 'TLSv1.2',
-                'base_domain': 'example.com',
-                'cookie_domain': '.example.com',
+                'base_domain': 'home.example',
+                'cookie_domain': '.home.example',
             },
             'certificates': [{
                 'id': 'cert_001',
-                'cert_path': '/etc/nginx/ssl/example.com/fullchain.pem',
-                'key_path': '/etc/nginx/ssl/example.com/privkey.pem',
+                'cert_path': '/etc/nginx/ssl/home.example/fullchain.pem',
+                'key_path': '/etc/nginx/ssl/home.example/privkey.pem',
             }],
             'rules': [
                 valid_rp_rule(),
@@ -152,7 +152,7 @@ check('主门户块显式 server_name 为主域名（规范化小写去尾点）
       re.search(r'server \{\n    server_name gw\.example\.com;\n    listen 9443 ssl;',
                 conf_on) is not None)
 check('主机域名仍保留独立 host server 块',
-      'server_name siyuan.example.com;' in conf_on)
+      'server_name siyuan.home.example;' in conf_on)
 check('开启后 server 块数量 = 3（拒绝块 + 主门户 + host 块）',
       conf_on.count('\nserver {') == 3,
       '实际=' + str(conf_on.count(chr(10) + 'server {')))
@@ -166,7 +166,7 @@ check('兜底拒绝块关闭 server_tokens（421 响应不泄露 nginx 版本）
       bool(_reject_body) and 'server_tokens off;' in _reject_body)
 host_block = ''
 for _b in conf_on.split('\nserver {')[1:]:
-    if 'server_name siyuan.example.com;' in _b:
+    if 'server_name siyuan.home.example;' in _b:
         host_block = _b
         break
 check('子域名 host 块仍含 auth_request 与 401 跳登录',
@@ -271,7 +271,7 @@ check('开启禁直连且主域名合法时通过校验',
       app.validate_config(c_ok) == [], f'实际={app.validate_config(c_ok)}')
 
 c_conflict = copy.deepcopy(base_cfg)
-c_conflict['gateway_domain'] = 'SiYuan.example.com'
+c_conflict['gateway_domain'] = 'SiYuan.Home.Example'
 c_conflict['reverse_proxy'] = {'rules': [valid_rp_rule()]}
 errs = app.validate_config(c_conflict)
 check('主域名与已启用服务 host 同名（大小写不敏感）被拒绝',
@@ -279,7 +279,7 @@ check('主域名与已启用服务 host 同名（大小写不敏感）被拒绝'
       f'实际={errs}')
 
 c_disabled = copy.deepcopy(base_cfg)
-c_disabled['gateway_domain'] = 'siyuan.example.com'
+c_disabled['gateway_domain'] = 'siyuan.home.example'
 c_disabled['reverse_proxy'] = {'rules': [valid_rp_rule(enabled=False)]}
 errs = app.validate_config(c_disabled)
 check('与未启用服务的 host 同名不拦截',
@@ -375,7 +375,7 @@ try:
             'gateway_reject_direct_ip': True,
             'gateway_domain': 'gw.example.com',
             'reverse_proxy': {
-                'settings': {'base_domain': 'example.com'},
+                'settings': {'base_domain': 'home.example'},
                 'rules': [],
             },
         })
@@ -403,7 +403,7 @@ try:
           st_data.get('gateway_domain') == 'gw.example.com',
           f'实际={st_data.get("gateway_domain")!r}')
     check('status 返回 suggested_base_domain',
-          st_data.get('suggested_base_domain') == 'example.com',
+          st_data.get('suggested_base_domain') == 'home.example',
           f'实际={st_data.get("suggested_base_domain")!r}')
     check('开启禁直连时 public_url 使用主域名',
           st_data.get('public_url') == 'https://gw.example.com:8443/',
@@ -444,7 +444,7 @@ api_base = {
     'gateway_reject_direct_ip': False, 'gateway_domain': '',
     'reverse_proxy': {
         'settings': {'default_cert_id': '', 'tls_min_version': 'TLSv1.2',
-                     'base_domain': 'example.com'},
+                     'base_domain': 'home.example'},
         'certificates': [],
         'rules': [valid_rp_rule()],
     },
@@ -543,7 +543,7 @@ try:
     check('非法主域名未触发 deploy', len(captured) == before_calls)
 
     r = client_a.post('/api/gateway/config', json={
-        'gateway_reject_direct_ip': True, 'gateway_domain': 'SiYuan.example.com'})
+        'gateway_reject_direct_ip': True, 'gateway_domain': 'SiYuan.Home.Example'})
     msg = (r.get_json() or {}).get('message') or ''
     check('主域名与已启用服务域名冲突返回 400',
           r.status_code == 400 and '冲突' in msg,

@@ -74,17 +74,17 @@ def base_config(**over):
             'settings': {
                 'default_cert_id': 'cert_001',
                 'tls_min_version': 'TLSv1.2',
-                'base_domain': 'example.com',
-                'cookie_domain': '.example.com',
+                'base_domain': 'home.example',
+                'cookie_domain': '.home.example',
             },
             'certificates': [{
                 'id': 'cert_001',
-                'cert_path': '/etc/nginx/ssl/example.com/fullchain.pem',
-                'key_path': '/etc/nginx/ssl/example.com/privkey.pem',
+                'cert_path': '/etc/nginx/ssl/home.example/fullchain.pem',
+                'key_path': '/etc/nginx/ssl/home.example/privkey.pem',
             }],
             'rules': [{
                 'id': 'rp_001', 'name': '思源', 'enabled': True,
-                'path_prefix': '/siy', 'host': 'siyuan.example.com',
+                'path_prefix': '/siy', 'host': 'siyuan.home.example',
                 'target_address': '192.168.100.218:6807', 'target_protocol': 'http',
                 'public_access': True, 'client_max_body_size': '10M',
                 'api_path_prefix': '', 'rewrite_root_paths': False,
@@ -101,27 +101,27 @@ sec('HD-1  对外域名校验器 _sanitize_rp_host')
 
 app = fresh()
 sh = app._sanitize_rp_host
-check('正常多段域名原样返回', sh('siyuan.example.com') == 'siyuan.example.com')
-check('大写归一化小写', sh('SiYuan.example.com') == 'siyuan.example.com')
-check('前后空格被裁掉', sh('  siyuan.example.com  ') == 'siyuan.example.com')
-check('结尾的点被去掉（FQDN 写法）', sh('siyuan.example.com.') == 'siyuan.example.com')
+check('正常多段域名原样返回', sh('siyuan.home.example') == 'siyuan.home.example')
+check('大写归一化小写', sh('SiYuan.Home.Example') == 'siyuan.home.example')
+check('前后空格被裁掉', sh('  siyuan.home.example  ') == 'siyuan.home.example')
+check('结尾的点被去掉（FQDN 写法）', sh('siyuan.home.example.') == 'siyuan.home.example')
 check('单段主机名允许', sh('router') == 'router')
 check('空串 = 不开 host 分发', sh('') == '')
 check('纯空白 = 不开 host 分发', sh('   ') == '')
 
 for bad, why in (
-    ('*.example.com', '通配是证书概念，不是路由概念'),
+    ('*.home.example', '通配是证书概念，不是路由概念'),
     ('*', '裸星号'),
-    ('http://siyuan.example.com', '带 scheme'),
-    ('siyuan.example.com:8443', '带端口'),
-    ('siyuan.example.com/x', '带路径'),
-    ('siyuan example.com', '带空格'),
-    ('siyuan.example.com;return 200', '带分号（指令注入）'),
-    ('siyuan.example.com#x', '带井号'),
-    ('siyuan..example.com', '空标签'),
-    ('-siyuan.example.com', '标签以连字符开头'),
-    ('siyuan-.example.com', '标签以连字符结尾'),
-    ('siyuan.example.com\nX-Evil: 1', '带换行'),
+    ('http://siyuan.home.example', '带 scheme'),
+    ('siyuan.home.example:8443', '带端口'),
+    ('siyuan.home.example/x', '带路径'),
+    ('siyuan home.example', '带空格'),
+    ('siyuan.home.example;return 200', '带分号（指令注入）'),
+    ('siyuan.home.example#x', '带井号'),
+    ('siyuan..home.example', '空标签'),
+    ('-siyuan.home.example', '标签以连字符开头'),
+    ('siyuan-.home.example', '标签以连字符结尾'),
+    ('siyuan.home.example\nX-Evil: 1', '带换行'),
     ('a' * 300 + '.top', '超长'),
 ):
     try:
@@ -137,7 +137,7 @@ sec('HD-2  反代目标主机校验器没有被放宽')
 # 放行 * 等于允许把 *.evil.com 写进 proxy_pass —— nginx 解析时当字面主机名，
 # 这是开一个注入面。host 分发用的是**另一套**校验器（_sanitize_rp_host），
 # 两者绝不能混。
-for bad in ('*.example.com', '*', 'a*b.com'):
+for bad in ('*.home.example', '*', 'a*b.com'):
     try:
         app._sanitize_domain(bad)
         check(f'_sanitize_domain 仍拒 {bad!r}', False, '被放行了 —— 注入面开了')
@@ -150,15 +150,15 @@ check('_sanitize_domain 仍接受正常域名',
 sec('HD-3  规则校验接受 host、拒重复、拒非法')
 
 clean, err = app._validate_rp_service({
-    'name': '思源', 'path_prefix': '/siy', 'host': 'siyuan.example.com',
+    'name': '思源', 'path_prefix': '/siy', 'host': 'siyuan.home.example',
     'target_address': '192.168.100.218:6807',
 })
 check('合法 host 被接受', err is None, str(err))
-check('clean 里带上了 host', err is None and clean.get('host') == 'siyuan.example.com')
+check('clean 里带上了 host', err is None and clean.get('host') == 'siyuan.home.example')
 check('host 大小写被归一', err is None and
       app._validate_rp_service({
-          'name': 'x', 'path_prefix': '/x', 'host': 'SiYuan.example.com',
-          'target_address': '192.168.100.218:6807'})[0].get('host') == 'siyuan.example.com')
+          'name': 'x', 'path_prefix': '/x', 'host': 'SiYuan.Home.Example',
+          'target_address': '192.168.100.218:6807'})[0].get('host') == 'siyuan.home.example')
 
 clean2, err2 = app._validate_rp_service({
     'name': 'NAS', 'path_prefix': '/nas', 'host': '',
@@ -173,15 +173,15 @@ _, err3 = app._validate_rp_service({
 check('带 scheme 的 host 被拒', err3 is not None, str(err3))
 
 _, err4 = app._validate_rp_service({
-    'name': '坏', 'path_prefix': '/bad', 'host': '*.example.com',
+    'name': '坏', 'path_prefix': '/bad', 'host': '*.home.example',
     'target_address': '192.168.100.10:5000',
 })
 check('带通配的 host 被拒', err4 is not None, str(err4))
 
 _, err5 = app._validate_rp_service({
-    'name': '重复', 'path_prefix': '/dup', 'host': 'siyuan.example.com',
+    'name': '重复', 'path_prefix': '/dup', 'host': 'siyuan.home.example',
     'target_address': '192.168.100.10:5000',
-}, existing={}, all_rules=[{'id': 'rp_x', 'name': '思源', 'host': 'siyuan.example.com'}])
+}, existing={}, all_rules=[{'id': 'rp_x', 'name': '思源', 'host': 'siyuan.home.example'}])
 check('与其它规则域名重复被拒', err5 is not None and '重复' in err5, str(err5))
 
 # ─────────────────────────────────────────────────────────────
@@ -189,12 +189,12 @@ sec('HD-4  规则迁移白名单保住 host 字段')
 
 cfg = {'reverse_proxy': {'rules': [{
     'id': 'rp_001', 'name': '思源', 'enabled': True, 'path_prefix': '/siy',
-    'host': 'siyuan.example.com', 'target_address': '192.168.100.218:6807',
+    'host': 'siyuan.home.example', 'target_address': '192.168.100.218:6807',
     'target_protocol': 'http', 'public_access': True,
 }]}}
 app._migrate_rp_rules(cfg)
 got = cfg['reverse_proxy']['rules'][0].get('host')
-check('迁移后 host 还在', got == 'siyuan.example.com', repr(got))
+check('迁移后 host 还在', got == 'siyuan.home.example', repr(got))
 
 # 落盘的脏值不能让整个迁移崩掉
 cfg2 = {'reverse_proxy': {'rules': [{
@@ -213,15 +213,15 @@ sec('HD-5  nginx 生成：host 入口多出一个 server 块')
 
 conf = app._generate_gateway_nginx_conf(base_config())
 check('生成了配置', bool(conf))
-check('出现 server_name siyuan.example.com',
-      'server_name siyuan.example.com;' in conf)
+check('出现 server_name siyuan.home.example',
+      'server_name siyuan.home.example;' in conf)
 check('server 块数量 = 2（默认块 + host 块）', conf.count('\nserver {') == 2,
       str(conf.count('\nserver {')))
 
 blocks = conf.split('\nserver {')
 host_block = ''
 for b in blocks[1:]:
-    if 'server_name siyuan.example.com;' in b:
+    if 'server_name siyuan.home.example;' in b:
         host_block = b
 check('找到 host 块', bool(host_block))
 
@@ -300,7 +300,7 @@ check('没有多出可执行的 nginx 指令',
 sec('HD-11 base_domain 从默认证书 SAN 推导')
 
 app2 = fresh()
-app2._get_cert_san = lambda p: ['*.example.com', 'example.com']
+app2._get_cert_san = lambda p: ['*.home.example', 'home.example']
 cfg_no_bd = {
     'reverse_proxy': {
         'settings': {'default_cert_id': 'cert_001'},
@@ -308,13 +308,13 @@ cfg_no_bd = {
         'rules': [],
     },
 }
-check('通配 SAN → 基础域名 example.com',
-      app2._rp_base_domain(cfg_no_bd) == 'example.com',
+check('通配 SAN → 基础域名 home.example',
+      app2._rp_base_domain(cfg_no_bd) == 'home.example',
       app2._rp_base_domain(cfg_no_bd))
 
-app2._get_cert_san = lambda p: ['example.com', 'www.example.com']
+app2._get_cert_san = lambda p: ['home.example', 'www.home.example']
 check('无通配但有多段 SAN → 取第一个',
-      app2._rp_base_domain(cfg_no_bd) == 'example.com')
+      app2._rp_base_domain(cfg_no_bd) == 'home.example')
 
 app2._get_cert_san = lambda p: []
 check('没有 SAN → 基础域名为空', app2._rp_base_domain(cfg_no_bd) == '')
@@ -325,7 +325,7 @@ cfg_expl = {'reverse_proxy': {
     'certificates': [{'id': 'cert_001', 'cert_path': '/x/fullchain.pem'}],
     'rules': [],
 }}
-app2._get_cert_san = lambda p: ['*.example.com']
+app2._get_cert_san = lambda p: ['*.home.example']
 check('显式 base_domain 优先于证书推导',
       app2._rp_base_domain(cfg_expl) == 'my.domain')
 
@@ -335,12 +335,12 @@ cfg_sync = {'reverse_proxy': {
     'certificates': [{'id': 'cert_001', 'cert_path': '/x/fullchain.pem'}],
     'rules': [],
 }}
-app2._get_cert_san = lambda p: ['*.example.com', 'example.com']
+app2._get_cert_san = lambda p: ['*.home.example', 'home.example']
 app2._rp_sync_base_domain(cfg_sync)
 check('未设过时自动补出 base_domain',
-      cfg_sync['reverse_proxy']['settings'].get('base_domain') == 'example.com')
+      cfg_sync['reverse_proxy']['settings'].get('base_domain') == 'home.example')
 check('同时补出 cookie 共享域',
-      cfg_sync['reverse_proxy']['settings'].get('cookie_domain') == '.example.com')
+      cfg_sync['reverse_proxy']['settings'].get('cookie_domain') == '.home.example')
 
 # 用户手动清空后不该被自动改回来
 cfg_keep = {'reverse_proxy': {
@@ -358,7 +358,7 @@ check('用户清空后不被自动改回',
 # 结果是 cookie 不带 Domain → 跨子域每换一个域名就要重登一次，
 # 而且面板上完全看不出来。
 app4 = fresh()
-app4._get_cert_san = lambda p: ['*.example.com', 'example.com']
+app4._get_cert_san = lambda p: ['*.home.example', 'home.example']
 app4.CONFIG_PATH = os.path.join(tempfile.mkdtemp(), 'savecfg.json')
 with open(app4.CONFIG_PATH, 'w', encoding='utf-8') as f:
     json.dump({'reverse_proxy': {
@@ -371,25 +371,25 @@ with open(app4.CONFIG_PATH, encoding='utf-8') as f:
     on_disk = json.load(f)
 disk_settings = (on_disk.get('reverse_proxy') or {}).get('settings') or {}
 check('落盘的配置里有 base_domain（认证服务靠它算共享域）',
-      disk_settings.get('base_domain') == 'example.com', repr(disk_settings))
+      disk_settings.get('base_domain') == 'home.example', repr(disk_settings))
 check('落盘的配置里有 cookie_domain',
-      disk_settings.get('cookie_domain') == '.example.com', repr(disk_settings))
+      disk_settings.get('cookie_domain') == '.home.example', repr(disk_settings))
 
 # ─────────────────────────────────────────────────────────────
 sec('HD-12 cookie 共享域推导')
 
 app3 = fresh()
-app3._get_cert_san = lambda p: ['*.example.com']
+app3._get_cert_san = lambda p: ['*.home.example']
 cfg_cd = {'reverse_proxy': {
-    'settings': {'default_cert_id': 'cert_001', 'base_domain': 'example.com'},
+    'settings': {'default_cert_id': 'cert_001', 'base_domain': 'home.example'},
     'certificates': [{'id': 'cert_001', 'cert_path': '/x/fullchain.pem'}],
     'rules': [],
 }}
 check('cookie_domain 缺省 → . + base_domain',
-      app3._rp_cookie_domain(cfg_cd) == '.example.com')
+      app3._rp_cookie_domain(cfg_cd) == '.home.example')
 
 cfg_cd2 = {'reverse_proxy': {
-    'settings': {'default_cert_id': 'cert_001', 'base_domain': 'example.com',
+    'settings': {'default_cert_id': 'cert_001', 'base_domain': 'home.example',
                  'cookie_domain': '.custom.top'},
     'certificates': [{'id': 'cert_001', 'cert_path': '/x/fullchain.pem'}],
     'rules': [],
@@ -408,7 +408,7 @@ sys.modules.pop('auth_gateway', None)
 ag = importlib.import_module('auth_gateway')
 ag.CONFIG_PATH = os.path.join(tempfile.mkdtemp(), 'agcfg.json')
 with open(ag.CONFIG_PATH, 'w', encoding='utf-8') as f:
-    json.dump({'reverse_proxy': {'settings': {'cookie_domain': '.example.com'}}}, f)
+    json.dump({'reverse_proxy': {'settings': {'cookie_domain': '.home.example'}}}, f)
 
 from flask import Response  # noqa: E402
 
@@ -418,12 +418,12 @@ def cookie_domain_for(host):
         return ag._effective_cookie_domain()
 
 
-check('子域 → 带 Domain=.example.com',
-      cookie_domain_for('siyuan.example.com:8443') == '.example.com')
+check('子域 → 带 Domain=.home.example',
+      cookie_domain_for('siyuan.home.example:8443') == '.home.example')
 check('父域本身 → 带 Domain',
-      cookie_domain_for('example.com:8443') == '.example.com')
+      cookie_domain_for('home.example:8443') == '.home.example')
 check('更深一层子域 → 带 Domain',
-      cookie_domain_for('a.b.example.com') == '.example.com')
+      cookie_domain_for('a.b.home.example') == '.home.example')
 check('IPv4 主机名 → 不带 Domain（浏览器会整条拒收）',
       cookie_domain_for('192.168.100.233:8443') == '',
       '带 Domain 的 cookie 会被浏览器整条丢弃，登录会静默失败')
@@ -433,33 +433,33 @@ check('无关域名 → 不带 Domain',
       cookie_domain_for('other.example.com') == '')
 
 # 响应级验证：Set-Cookie 头里确实带上了 Domain
-with ag.app.test_request_context('/', headers={'Host': 'siyuan.example.com:8443'}):
+with ag.app.test_request_context('/', headers={'Host': 'siyuan.home.example:8443'}):
     resp = Response('ok')
     ag._set_cookies(resp, 'tok', 'dev')
     sc = resp.headers.get('Set-Cookie', '')
-# Flask 会把前导点去掉（Set-Cookie 里写成 Domain=example.com），
+# Flask 会把前导点去掉（Set-Cookie 里写成 Domain=home.example），
 # 语义一样：浏览器按 RFC 6265 忽略前导点，父域 + 全部子域都会带上。
-check('Set-Cookie 带 Domain=example.com', 'Domain=example.com' in sc, sc)
+check('Set-Cookie 带 Domain=home.example', 'Domain=home.example' in sc, sc)
 
 # 键不存在 → 从 base_domain 推导（与面板 app.py 的语义必须一致）
 ag.CONFIG_PATH = os.path.join(tempfile.mkdtemp(), 'agcfg_bd.json')
 with open(ag.CONFIG_PATH, 'w', encoding='utf-8') as f:
-    json.dump({'reverse_proxy': {'settings': {'base_domain': 'example.com'}}}, f)
+    json.dump({'reverse_proxy': {'settings': {'base_domain': 'home.example'}}}, f)
 ag._config_cache['mtime'] = None
 ag._config_cache['data'] = None
-with ag.app.test_request_context('/', headers={'Host': 'siyuan.example.com:8443'}):
+with ag.app.test_request_context('/', headers={'Host': 'siyuan.home.example:8443'}):
     check('只给 base_domain 也能推出共享域（键不存在 → 推导）',
-          ag._effective_cookie_domain() == '.example.com',
+          ag._effective_cookie_domain() == '.home.example',
           ag._effective_cookie_domain())
 
 # 键存在但值为空 = 用户明确清空 → 不共享
 ag.CONFIG_PATH = os.path.join(tempfile.mkdtemp(), 'agcfg_cd.json')
 with open(ag.CONFIG_PATH, 'w', encoding='utf-8') as f:
     json.dump({'reverse_proxy': {'settings': {
-        'base_domain': 'example.com', 'cookie_domain': ''}}}, f)
+        'base_domain': 'home.example', 'cookie_domain': ''}}}, f)
 ag._config_cache['mtime'] = None
 ag._config_cache['data'] = None
-with ag.app.test_request_context('/', headers={'Host': 'siyuan.example.com:8443'}):
+with ag.app.test_request_context('/', headers={'Host': 'siyuan.home.example:8443'}):
     check('cookie_domain 键存在且为空 = 用户清空 → 不共享',
           ag._effective_cookie_domain() == '',
           ag._effective_cookie_domain())
@@ -468,10 +468,10 @@ with ag.app.test_request_context('/', headers={'Host': 'siyuan.example.com:8443'
 ag.CONFIG_PATH = os.path.join(tempfile.mkdtemp(), 'agcfg_dirty.json')
 with open(ag.CONFIG_PATH, 'w', encoding='utf-8') as f:
     json.dump({'reverse_proxy': {'settings': {
-        'cookie_domain': '.example.com; Domain=evil.com'}}}, f)
+        'cookie_domain': '.home.example; Domain=evil.com'}}}, f)
 ag._config_cache['mtime'] = None
 ag._config_cache['data'] = None
-with ag.app.test_request_context('/', headers={'Host': 'siyuan.example.com:8443'}):
+with ag.app.test_request_context('/', headers={'Host': 'siyuan.home.example:8443'}):
     check('脏 cookie_domain 被净化掉（不会拼进 Set-Cookie）',
           ag._effective_cookie_domain() == '',
           repr(ag._effective_cookie_domain()))
@@ -492,7 +492,7 @@ with open(ag.CONFIG_PATH, 'w', encoding='utf-8') as f:
         'gateway_port': 8443,
         'reverse_proxy': {'rules': [{
             'id': 'rp_001', 'name': '思源', 'enabled': True,
-            'path_prefix': '/siy', 'host': 'siyuan.example.com',
+            'path_prefix': '/siy', 'host': 'siyuan.home.example',
             'public_access': True, 'icon': 'S',
         }]},
     }, f)
@@ -507,16 +507,16 @@ orig_lan = ag.is_lan_source
 ag._authenticated = lambda: True
 ag.is_lan_source = lambda cfg: True
 try:
-    with ag.app.test_request_context('/', headers={'Host': 'example.com:8443'}):
+    with ag.app.test_request_context('/', headers={'Host': 'home.example:8443'}):
         data = json.loads(ag.auth_portal().get_data(as_text=True))
 finally:
     ag._authenticated = orig_auth
     ag.is_lan_source = orig_lan
 
 svc = (data.get('services') or [{}])[0]
-check('门户服务里带 host', svc.get('host') == 'siyuan.example.com', repr(svc.get('host')))
+check('门户服务里带 host', svc.get('host') == 'siyuan.home.example', repr(svc.get('host')))
 check('门户服务里带绝对地址（含端口）',
-      svc.get('url') == 'https://siyuan.example.com:8443/', repr(svc.get('url')))
+      svc.get('url') == 'https://siyuan.home.example:8443/', repr(svc.get('url')))
 check('门户服务里仍带 path 前缀（老入口没丢）', svc.get('path') == '/siy')
 
 # 没有 host 的规则 → url 退回路径前缀
@@ -535,7 +535,7 @@ ag._config_cache['data'] = None
 ag._authenticated = lambda: True
 ag.is_lan_source = lambda cfg: True
 try:
-    with ag.app.test_request_context('/', headers={'Host': 'example.com:8443'}):
+    with ag.app.test_request_context('/', headers={'Host': 'home.example:8443'}):
         data2 = json.loads(ag.auth_portal().get_data(as_text=True))
 finally:
     ag._authenticated = orig_auth

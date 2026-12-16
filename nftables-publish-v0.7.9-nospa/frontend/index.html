@@ -1860,7 +1860,7 @@
               @input="config.dns_lan_servers = $event.target.value.split(',').map(s => s.trim()).filter(s => s)"
               placeholder="192.168.100.218, 192.168.100.50"
               class="mt-1 w-full px-3 py-2 border rounded text-sm bg-white focus:outline-none focus:ring-2 focus:ring-black">
-            <p class="text-xs text-gray-400 mt-1">例如：192.168.100.218（do 主机 adguardhome）</p>
+            <p class="text-xs text-gray-400 mt-1">例如：192.168.100.218（内网 DNS / AdGuard Home）</p>
           </div>
           <div x-show="config.dns_lan_resolver_enabled" x-transition class="flex items-center justify-between">
             <div>

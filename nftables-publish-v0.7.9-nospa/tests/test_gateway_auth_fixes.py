@@ -451,13 +451,13 @@ except OSError:
 sec("P1-11  登录 CSRF 的 origin 锚点")
 # ══════════════════════════════════════════════════════════════════════
 write_cfg(dict(BASE_CFG, gateway_port=8443, reverse_proxy={
-    "settings": {"base_domain": "example.com"},
-    "rules": [{"name": "群晖", "host": "siyuan.example.com", "path_prefix": "/nas",
+    "settings": {"base_domain": "home.example"},
+    "rules": [{"name": "群晖", "host": "siyuan.home.example", "path_prefix": "/nas",
                "enabled": True, "public_access": True}],
 }))
 
 
-def login_with_origin(origin, host="example.com"):
+def login_with_origin(origin, host="home.example"):
     c = client()
     h = {"Host": host}
     if origin is not None:
@@ -465,19 +465,19 @@ def login_with_origin(origin, host="example.com"):
     return c.post("/auth/login", json={"password": "test1234"}, headers=h)
 
 
-r = login_with_origin("https://example.com:8443")
+r = login_with_origin("https://home.example:8443")
 check("同源 Origin（配置里的域名）→ 放行", r.status_code != 403, f"HTTP {r.status_code}")
-r = login_with_origin("https://siyuan.example.com:8443")
+r = login_with_origin("https://siyuan.home.example:8443")
 check("同源子域 → 放行", r.status_code != 403, f"HTTP {r.status_code}")
 r = login_with_origin("https://evil.example.com")
 check("跨站 Origin → 403", r.status_code == 403, f"HTTP {r.status_code}")
 r = login_with_origin("https://evil.example.com", host="evil.example.com")
 check("Origin 与 Host 同时伪造仍被拒（锚点不是客户端可控的 Host）",
       r.status_code == 403, f"HTTP {r.status_code}")
-r = login_with_origin("https://example.com:9999")
+r = login_with_origin("https://home.example:9999")
 check("同主机但**端口不同** → 403（端口纳入比较）", r.status_code == 403,
       f"HTTP {r.status_code}")
-r = login_with_origin("https://example.com")
+r = login_with_origin("https://home.example")
 check("同源默认端口 → 放行", r.status_code != 403, f"HTTP {r.status_code}")
 write_cfg(BASE_CFG)
 

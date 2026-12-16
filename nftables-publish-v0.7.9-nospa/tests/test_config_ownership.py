@@ -177,7 +177,7 @@ try:
         'public_access': False})
     check('再建一条规则成功', r.status_code == 200, f'status={r.status_code}')
     r = client.post('/api/reverse-proxy/certificates/upload', data={
-        'domain': 'example.com',
+        'domain': 'home.example',
         'cert_file': (io.BytesIO(b'-----BEGIN CERTIFICATE-----\nX\n'), 'c.pem'),
         'key_file': (io.BytesIO(b'-----BEGIN PRIVATE KEY-----\nX\n'), 'k.pem')})
     check('上传证书成功', r.status_code == 200, f'status={r.status_code}')

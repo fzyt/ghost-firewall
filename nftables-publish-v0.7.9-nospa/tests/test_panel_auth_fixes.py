@@ -308,13 +308,13 @@ def main():
     # 场景一：settings 里有 base_domain，没有 cookie_domain
     cfg = app.load_config()
     cfg['reverse_proxy'] = {'rules': [], 'certificates': [],
-                            'settings': {'base_domain': 'example.com'}}
+                            'settings': {'base_domain': 'home.example'}}
     app.save_config(cfg)
     panel_cd = app._rp_cookie_domain(app.load_config())
     gw_cd = ag._cookie_domain(app.load_config())
     check('两边对「只有 base_domain」的推导结果一致',
           panel_cd == gw_cd, f'面板={panel_cd!r} 网关={gw_cd!r}')
-    check('推导结果确实是共享域', panel_cd == '.example.com', repr(panel_cd))
+    check('推导结果确实是共享域', panel_cd == '.home.example', repr(panel_cd))
 
     # 场景二：settings 里什么都没有，但**默认证书的 SAN 能推出 base_domain**
     # ⇒ 面板如果自己推导就会返回 '.good.example.com'，而网关只读落盘值 ⇒ ''。

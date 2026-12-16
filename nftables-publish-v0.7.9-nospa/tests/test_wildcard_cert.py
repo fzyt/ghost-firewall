@@ -66,12 +66,12 @@ sec('WC-1  证书域名解析器支持 *. 前缀')
 
 app = fresh()
 scd = app._sanitize_cert_domain
-check('普通域名 → (base, False)', scd('example.com') == ('example.com', False))
-check('通配域名 → (base, True)', scd('*.example.com') == ('example.com', True))
+check('普通域名 → (base, False)', scd('home.example') == ('home.example', False))
+check('通配域名 → (base, True)', scd('*.home.example') == ('home.example', True))
 check('通配 + 大写 → 归一化小写',
-      scd('*.example.com') == ('example.com', True))
-check('前后空格被裁掉', scd('  example.com  ') == ('example.com', False))
-for bad in ('', '   ', '*.', '*.example.com.', 'example', 'a..b', '*.a b', 'example.com/../x'):
+      scd('*.HOME.EXAMPLE') == ('home.example', True))
+check('前后空格被裁掉', scd('  home.example  ') == ('home.example', False))
+for bad in ('', '   ', '*.', '*.home.example.', 'invalid', 'a..b', '*.a b', 'home.example/../x'):
     try:
         scd(bad)
         check(f'非法输入 {bad!r} 被拒', False, '竟然通过了')
@@ -84,7 +84,7 @@ sec('WC-2  反代目标主机校验器没有被放宽')
 # _sanitize_domain 是 _sanitize_target_address 用的（反代 proxy_pass 的
 # 目标主机）。放行 * 等于允许把 *.evil.com 写进 proxy_pass —— nginx
 # 解析时是当字面主机名的，这是放开一个注入面。
-for bad in ('*.example.com', '*', 'a*b.com'):
+for bad in ('*.home.example', '*', 'a*b.com'):
     try:
         app._sanitize_domain(bad)
         check(f'_sanitize_domain 仍拒 {bad!r}', False, '被放行了 —— 注入面开了')
@@ -107,8 +107,8 @@ key = os.path.join(tmp, 'k.pem')
 gen = _sp.run([
     'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
     '-keyout', key, '-out', crt, '-days', '1',
-    '-subj', '/CN=example.com',
-    '-addext', 'subjectAltName=DNS:*.example.com,DNS:example.com',
+    '-subj', '/CN=home.example',
+    '-addext', 'subjectAltName=DNS:*.home.example,DNS:home.example',
 ], capture_output=True, text=True)
 if gen.returncode != 0:
     check('能生成测试用自签证书', False, gen.stderr[:120])
@@ -116,7 +116,7 @@ else:
     check('能生成测试用自签证书', True)
     sans = app._get_cert_san(crt)
     check('SAN 解析出两个域名',
-          sans == ['*.example.com', 'example.com'], f'实际 {sans}')
+          sans == ['*.home.example', 'home.example'], f'实际 {sans}')
     check('泛域名项带 * 前缀', any(s.startswith('*.') for s in sans))
 
     # 老代码的坑：表头是 "Subject Alternative Name"，
@@ -204,21 +204,21 @@ def _capture_issue(wildcard):
     a._get_cert_expiry = lambda p: ('2027-01-01T00:00:00Z', 90)
     a._harden_key_for_nginx_worker = lambda p: None
     creds = {'Ali_Key': 'k', 'Ali_Secret': 's'}
-    ok, res = a._acme_issue('example.com', 'ali', creds, wildcard=wildcard)
+    ok, res = a._acme_issue('home.example', 'ali', creds, wildcard=wildcard)
     return ok, calls, res
 
 
 ok, calls, res = _capture_issue(True)
 check('泛域名签发成功', ok, str(res)[:120])
 issue_args = calls[0] if calls else []
-check('命令里有裸域 -d example.com',
-      '-d' in issue_args and 'example.com' in issue_args, str(issue_args))
-check('命令里有第二个 -d *.example.com',
-      issue_args.count('-d') == 2 and '*.example.com' in issue_args,
+check('命令里有裸域 -d home.example',
+      '-d' in issue_args and 'home.example' in issue_args, str(issue_args))
+check('命令里有第二个 -d *.home.example',
+      issue_args.count('-d') == 2 and '*.home.example' in issue_args,
       str(issue_args))
 check('两个 -d 相邻（先裸域后通配）',
-      issue_args[issue_args.index('-d') + 1] == 'example.com'
-      and issue_args[issue_args.index('-d') + 3] == '*.example.com',
+      issue_args[issue_args.index('-d') + 1] == 'home.example'
+      and issue_args[issue_args.index('-d') + 3] == '*.home.example',
       str(issue_args))
 check('仍走 --dns dns_ali', 'dns_ali' in issue_args, str(issue_args))
 
@@ -238,7 +238,7 @@ open(fake_acme, 'w').write('#!/bin/sh\n')
 os.chmod(fake_acme, 0o755)
 a._acme_sh_path = lambda: fake_acme
 a.NGINX_SSL_DIR = os.path.join(sandbox, 'ssl')
-ok, res = a._acme_issue('example.com', 'ali', {'Ali_Key': 'k', 'Ali_Secret': 's'})
+ok, res = a._acme_issue('home.example', 'ali', {'Ali_Key': 'k', 'Ali_Secret': 's'})
 check('缺插件时签发失败', not ok)
 check('报错提到「插件」', '插件' in res.get('error', ''), res.get('error', '')[:120])
 check('报错提到裁剪版 acme.sh', 'acme-acmesh' in res.get('error', ''),
