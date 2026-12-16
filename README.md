@@ -38,7 +38,7 @@ Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路�
 
 | 模块 | 说明 |
 |------|------|
-| **认证网关** | 单端口汇聚所有服务，按路径前缀区分，公网访问需认证 |
+| **认证网关** | 单端口汇聚所有服务，按路径前缀区分，公网访问需认证；支持禁止 IP / 未知域名直连（`default_server` + `ssl_reject_handshake on` + `server_tokens off` + `return 444`），TLS 握手期直接断开不下发证书，可绑定网关主域名并与子域名 `host` 分发共存 |
 | **端口敲门与 SPA** | 自定义 4 端口敲门序列，支持 **TCP / UDP 协议自选**（TCP 仅匹配纯 SYN），敲对才把来源 IP 加进白名单；新增 **fwknop 2.6.11 原生兼容 SPA 单包授权**：AES-256-CBC + HMAC-SHA256、逐源限速、`/tmp` 持久化防重放、三档源 IP 校验（`source_only` / `strict_match` 双向绑定防 MITM 截包 / `packet_ip`）与停机隐身（屏蔽发往 WAN 的端口不可达 ICMP） |
 | **WireGuard VPN** | 极简 WireGuard 管理：一键初始化与新增 / 删改设备，纯 Python 离线 SVG 二维码零外链；支持 `direct` 直放与 `knock_required` 敲门 / SPA 双重隐身两种模式，`direct` 模式支持停机隐身；支持面板访问授权；`setup.sh` / `setup-linux.sh` 内置 WireGuard 依赖且开机自动拉起接口 |
 | **通知渠道** | 敲门成功与 SPA 授权支持 **SMTP 邮件 + Webhook** 独立开关；Webhook 支持钉钉 / 飞书 / 企微 / Bark / 通用 JSON，并可推送 **DDNS 更新通知**（可选隐藏公网 IP） |
@@ -119,6 +119,7 @@ ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<服务器IP>
 
 - **面板口令**用 PBKDF2-HMAC-SHA256 / 200000 轮哈希（标准库 `hashlib` 实现，不引第三方依赖）
 - **认证服务只监听 `127.0.0.1`**，公网侧只有 nginx 一个入口
+- **禁止 IP / 未知域名直连**：开启后由独立 `default_server` 在 TLS 握手期用 `ssl_reject_handshake on` 拒绝直连 IP、无 SNI 与未知域名，不下发证书（配合 `server_tokens off` 隐藏版本、`return 444` 拒绝 Host 篡改），可绑定网关主域名且与子域名 `host` 分发共存
 - **关键文件权限**：配置 `640 root:nftweb`、会话密钥 `600 root:root`，
   且网关进程的 **gid 必须等于配置文件的组 gid** —— 读不到配置时网关会**静默退回默认值而不报错**，
   部署自检会专门验这一条
@@ -163,7 +164,7 @@ ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<服务器IP>
 │   ├── tools/
 │   │   ├── deploy.sh             # 升级部署脚本（开发机执行，SSH 驱动设备）
 │   │   └── verify-fixes.sh       # 真机复验
-│   └── tests/                    # 92 个 Python 行为测试（test_*.py）+ 29 个前端测试（test_*.js）+ 76 个变异脚本
+│   └── tests/                    # 93 个 Python 行为测试（test_*.py）+ 29 个前端测试（test_*.js）+ 77 个变异脚本（mutation_check_*.py）
 ├── 04-文档/                      # 常见问题解决指南
 ├── 报告/                         # 安全审查报告、问题清单、真机测试记录
 └── *.md                          # 设计文档与历史审查 / 验收报告
@@ -191,7 +192,7 @@ ssh -L 127.0.0.1:5443:127.0.0.1:5443 <user>@<服务器IP>
 ```bash
 cd nftables-publish-v0.7.9-nospa
 
-# 全量回归（92 个 Python 行为测试 + 29 个前端测试 + 76 个变异脚本，零外部依赖）
+# 全量回归（93 个 Python 行为测试 + 29 个前端测试 + 77 个变异脚本，零外部依赖）
 bash tests/run_all.sh
 
 # 真浏览器 e2e（playwright-core + Chromium，装在仓库外）
@@ -223,6 +224,10 @@ bash tests/run-e2e.sh portal    # 认证门户全链路
 - **Zero CDN** — Alpine.js and Tailwind are vendored locally, so the Content-Security-Policy can be strict.
 - **Not exposed by default** — since v0.8.0 the admin panel is LAN-only (loopback-only on cloud servers);
   the single public entry point is an authenticated reverse-proxy gateway.
+- **Gateway direct-IP / unknown-domain protection** — optional mode using an nginx `default_server`
+  with `ssl_reject_handshake on`, `server_tokens off` and `return 444` to reject direct-IP / unknown-SNI
+  connections during the TLS handshake without sending a certificate; supports binding a dedicated gateway
+  domain and coexists with subdomain `host` routing.
 - **Features** — firewall rules; port knocking with selectable TCP/UDP protocol and fwknop 2.6.11
   compatible SPA (AES-256-CBC + HMAC-SHA256, per-source rate limiting, persistent replay protection,
   three source-IP modes including strict binding against MITM preemption, and stealth output rules);
