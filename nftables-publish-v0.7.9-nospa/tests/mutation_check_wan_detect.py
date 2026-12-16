@@ -82,6 +82,21 @@ MUTANTS = [
     ('S5  setup.sh 不再排除虚拟接口', 'setup',
      '    if _wan_iface_is_virtual "$_name"; then return 0; fi',
      '    if false; then return 0; fi'),
+    ('W11 DSA master 不再从候选排除', 'wan',
+     "        if _is_dsa_master(sys_net_dir, n):\n            continue",
+     "        if False:\n            continue"),
+    ('W12 wan/wan0 名称优先级失效', 'wan',
+     "    if preferred:\n        cands = preferred + [n for n in cands if not _is_preferred_wan_name(n)]",
+     "    if False:\n        cands = preferred + [n for n in cands if not _is_preferred_wan_name(n)]"),
+    ('W13 新增虚拟口前缀（tailscale/zt/utun/dummy/miireg）缺失', 'wan',
+     "    'tailscale', 'zt', 'utun', 'dummy', 'miireg',",
+     "    'unused',"),
+    ('S6  setup.sh 不再优先 wan/wan0 名称', 'setup',
+     '            if ! _wan_iface_is_preferred_wan "$_name"; then _rank=$((_rank + 3)); fi',
+     '            :'),
+    ('S7  setup.sh 新增虚拟口前缀缺失', 'setup',
+     '        wg*|docker*|veth*|virbr*|tun*|tap*|sit*|gre*|ip6tnl*|ip6gre*|erspan*|ifb*|teql*|br-*|tailscale*|zt*|utun*|dummy*|miireg*) return 0 ;;',
+     '        wg*|docker*|veth*|virbr*|tun*|tap*|sit*|gre*|ip6tnl*|ifb*|teql*|br-*) return 0 ;;'),
 ]
 
 

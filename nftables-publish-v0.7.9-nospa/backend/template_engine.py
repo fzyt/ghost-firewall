@@ -326,6 +326,43 @@ def _inject_wg_rules(template, variables):
     return '\n'.join(lines)
 
 
+def _inject_wg_stealth_chain(template, variables):
+    """WG direct 模式也注入 port-unreachable 隐身输出链。
+
+    WG 未开启、非 direct 或 SPA 已注入时原样返回（SPA+WG 只保留一条链）。
+    """
+    wg_enabled = str(variables.get('WG_ENABLED') or '').strip().lower()
+    if wg_enabled != 'true':
+        return template
+    wg_mode = str(variables.get('WG_ACCESS_MODE') or '').strip().lower()
+    if wg_mode != 'direct':
+        return template
+    if 'chain output_spa_stealth' in template:
+        return template
+    spec = _spa_chain_spec(template)
+    if spec is None:
+        print('[WARN] 模板里认不出受控表名，WireGuard 隐身规则未注入', flush=True)
+        return template
+    table_line = spec[0]
+    lines = template.split('\n')
+    try:
+        table_idx = lines.index(table_line)
+    except ValueError:
+        print('[WARN] 模板里找不到表定义行，WireGuard 隐身规则未注入', flush=True)
+        return template
+    table_close = _find_table_close_line(lines, table_idx)
+    if table_close is None:
+        print('[WARN] 模板里找不到表结束花括号，WireGuard 隐身规则未注入', flush=True)
+        return template
+    if table_line == 'table inet fw4 {':
+        out_if = 'oifname $WAN_IF'
+    else:
+        out_if = 'oifname != "lo"'
+    chain_text = _SPA_STEALTH_CHAIN_FMT % (out_if, out_if)
+    lines[table_close:table_close] = chain_text.split('\n')
+    return '\n'.join(lines)
+
+
 def split_list_elem(raw):
     """把名单元素的中间形态拆成 (ip, timeout_clause)。
 
@@ -442,6 +479,8 @@ def generate_rules(variables, log_switches, list_elements=None):
 
     # WireGuard：按平台注入放行/转发/NAT 规则（关闭时原样返回）。
     template = _inject_wg_rules(template, variables)
+    # WG direct 模式下同样抑制 port-unreachable，避免未拉起时被 UDP 探测发现。
+    template = _inject_wg_stealth_chain(template, variables)
 
     # 敲门协议：tcp 时把敲门规则从 UDP 换成 TCP（只匹配纯 SYN）。
     # udp（缺省）时这里是空操作 ⇒ 渲染结果与改动前逐字节一致。

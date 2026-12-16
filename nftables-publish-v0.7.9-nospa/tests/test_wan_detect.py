@@ -107,7 +107,7 @@ config interface 'wan'
 
 
 def add_iface(sysfs, name, carrier=None, operstate=None, brif=None,
-              master_target=None):
+              master_target=None, upper=None, lower=None):
     d = os.path.join(sysfs, name)
     os.makedirs(d, exist_ok=True)
     if carrier is not None:
@@ -119,6 +119,10 @@ def add_iface(sysfs, name, carrier=None, operstate=None, brif=None,
             os.makedirs(os.path.join(d, 'brif', m), exist_ok=True)
     if master_target:
         os.symlink(master_target, os.path.join(d, 'master'))
+    for u in (upper or []):
+        os.symlink('../' + u, os.path.join(d, 'upper_' + u))
+    for l in (lower or []):
+        os.symlink('../' + l, os.path.join(d, 'lower_' + l))
     return d
 
 
@@ -137,8 +141,17 @@ def make_env(tmp, network_text, ifaces, route_text=None):
     return netconf, sysfs, route
 
 
-def detect(tmp, network_text, ifaces, route_text=None, lan_if='br-lan'):
+def build_env(tmp, network_text, ifaces, route_text=None, extra_setup=None):
     netconf, sysfs, route = make_env(tmp, network_text, ifaces, route_text)
+    if extra_setup is not None:
+        extra_setup(sysfs)
+    return netconf, sysfs, route
+
+
+def detect(tmp, network_text, ifaces, route_text=None, lan_if='br-lan',
+           extra_setup=None):
+    netconf, sysfs, route = build_env(tmp, network_text, ifaces, route_text,
+                                      extra_setup)
     return wan_detect.detect_wan_interface(
         lan_if=lan_if, network_conf_path=netconf,
         sys_net_dir=sysfs, proc_route_path=route)
@@ -635,8 +648,10 @@ try:
     check('setup.sh init_config 写入 wan_if_mode=auto',
           '"wan_if_mode": "auto"' in setup_src)
 
-    def sh_detect(td, network_text, ifaces, route_text=None, lan_if='br-lan'):
-        netconf, sysfs, route = make_env(td, network_text, ifaces, route_text)
+    def sh_detect(td, network_text, ifaces, route_text=None, lan_if='br-lan',
+                  extra_setup=None):
+        netconf, sysfs, route = build_env(td, network_text, ifaces, route_text,
+                                          extra_setup)
         script = os.path.join(td, 'probe.sh')
         write(script,
               f'. {shlex.quote(setup_lib)}\n'
@@ -728,6 +743,417 @@ try:
               rc == 0 and out == 'eth1', f'rc={rc} out={out!r} err={err[:120]}')
 finally:
     shutil.rmtree(_setup_tmp, ignore_errors=True)
+
+# =====================================================================
+sec('12. 12 种非常规 OpenWrt 接口场景 S1-S12（Python + Shell 双向）')
+
+# 重新落一份 setup.sh 函数库（section 11 的临时目录已清理）
+os.makedirs(_setup_tmp, exist_ok=True)
+_setup_src2 = open(SETUP, encoding='utf-8').read()
+_lines2 = _setup_src2.splitlines()
+while _lines2 and _lines2[-1].strip() == '':
+    _lines2.pop()
+assert _lines2[-1].strip() == 'main "$@"', f'末行不是 main: {_lines2[-1]!r}'
+_lines2.pop()
+write(setup_lib, chr(10).join(_lines2) + chr(10))
+
+
+def _run_case(case):
+    label = case['name']
+    lan_if = case.get('lan_if', 'br-lan')
+    det = None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            det = detect(td, case['network'], case['ifaces'], case['route'],
+                         lan_if=lan_if, extra_setup=case.get('extra_setup'))
+    except Exception as e:
+        det = {'wan_if': '', 'source': 'EXC', 'is_pppoe': None,
+               'candidates': [], 'lan_members': [],
+               'error': type(e).__name__ + ': ' + str(e)}
+    check('[%s] Python wan_if=%r' % (label, case['want']),
+          det.get('wan_if') == case['want'] and det.get('source') != 'EXC',
+          str(det)[:240])
+    check('[%s] Python source=%s' % (label, case['source']),
+          det.get('source') == case['source'], str(det)[:240])
+    if 'is_pppoe' in case:
+        check('[%s] Python is_pppoe=%s' % (label, case['is_pppoe']),
+              det.get('is_pppoe') == case['is_pppoe'], str(det)[:240])
+    for desc, ok in (case.get('py_checks') or (lambda d: []))(det):
+        check('[%s] Python %s' % (label, desc), ok, str(det)[:240])
+    with tempfile.TemporaryDirectory() as td:
+        rc, out, err = sh_detect(td, case['network'], case['ifaces'],
+                                 case['route'], lan_if=lan_if,
+                                 extra_setup=case.get('extra_setup'))
+    check('[%s] Shell -> %r' % (label, case['want']),
+          rc == 0 and out == case['want'],
+          'rc=%s out=%r err=%s' % (rc, out, err[:120]))
+    return det
+
+
+ROUTE_BR = ROUTE_HEADER + route_line('br-lan')
+NET_DSA = """config device
+    option name 'br-lan'
+    option type 'bridge'
+    list ports 'lan1'
+    list ports 'lan2'
+    list ports 'lan3'
+
+config interface 'lan'
+    option device 'br-lan'
+    option proto 'static'
+"""
+NET_VLAN = """config device
+    option name 'br-lan'
+    option type 'bridge'
+    list ports 'eth0.1'
+
+config interface 'lan'
+    option device 'br-lan'
+    option proto 'static'
+
+config interface 'wan'
+    option device 'eth0.2'
+    option proto 'dhcp'
+"""
+NET_PPPOE_VLAN = NET_VLAN.replace("option proto 'dhcp'",
+                                  "option proto 'pppoe'")
+NET_PPPOE_VLAN_41 = NET_VLAN.replace("eth0.2", "wan.41").replace(
+    "option proto 'dhcp'", "option proto 'pppoe'")
+NET_DSA_PRIO = NETWORK_LAN_ONLY.replace("list ports 'eth0'",
+                                        "list ports 'lan1'")
+NET_NO_ETH0 = NETWORK_LAN_ONLY.replace("list ports 'eth0'",
+                                       "list ports 'phy0-ap0'")
+
+cases = []
+
+# S1a: DSA 硬路由（eth0 CPU master + lan1..lan3 在 br-lan + 独立 wan）
+cases.append({
+    'name': 'S1a DSA 硬路由优先 wan 且排除 eth0 master',
+    'network': NET_DSA,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up',
+             brif=['lan1', 'lan2', 'lan3']),
+        dict(name='eth0', carrier=1, operstate='up', upper=['lan1', 'wan']),
+        dict(name='lan1', carrier=1, operstate='up', lower=['eth0']),
+        dict(name='lan2', carrier=1, operstate='up', lower=['eth0']),
+        dict(name='lan3', carrier=1, operstate='up', lower=['eth0']),
+        dict(name='wan', carrier=1, operstate='up', lower=['eth0']),
+    ],
+    'route': ROUTE_BR,
+    'want': 'wan', 'source': 'non_lan_physical',
+    'py_checks': lambda d: [
+        ('candidates 仅 wan 且无 eth0',
+         d.get('candidates') == ['wan'] and 'eth0' not in d.get('candidates', [])),
+        ('lan_members 为 lan1..lan3',
+         d.get('lan_members') == ['lan1', 'lan2', 'lan3']),
+    ],
+})
+
+# S1b: wan 名称优先于 carrier=1 的其他候选
+cases.append({
+    'name': 'S1b 明确 wan 口优先于 carrier=1 的其他口',
+    'network': NET_DSA_PRIO,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['lan1']),
+        dict(name='eth0', carrier=1, operstate='up', upper=['wan']),
+        dict(name='lan1', carrier=1, operstate='up', lower=['eth0']),
+        dict(name='wan', carrier=0, operstate='down', lower=['eth0']),
+        dict(name='eth2', carrier=1, operstate='up'),
+    ],
+    'route': ROUTE_BR,
+    'want': 'wan', 'source': 'non_lan_physical',
+    'py_checks': lambda d: [
+        ('candidates 首项为 wan 且排除 eth0',
+         bool(d.get('candidates')) and d['candidates'][0] == 'wan'
+         and 'eth0' not in d['candidates']),
+    ],
+})
+
+# S2a: 老式 VLAN 子接口 WAN（device）
+cases.append({
+    'name': 'S2a VLAN 子接口 WAN（device=eth0.2）',
+    'network': NET_VLAN,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['eth0.1']),
+        dict(name='eth0', carrier=1, operstate='up'),
+        dict(name='eth0.1', carrier=1, operstate='up'),
+        dict(name='eth0.2', carrier=1, operstate='up'),
+    ],
+    'route': ROUTE_BR,
+    'want': 'eth0.2', 'source': 'uci_wan', 'is_pppoe': False,
+    'py_checks': lambda d: [
+        ('lan_members 仅 eth0.1', d.get('lan_members') == ['eth0.1']),
+    ],
+})
+
+# S2b: 老式 VLAN 子接口 WAN（option ifname）
+cases.append({
+    'name': 'S2b VLAN 子接口 WAN（ifname=eth0.2）',
+    'network': NET_VLAN.replace("option device 'eth0.2'",
+                                "option ifname 'eth0.2'"),
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['eth0.1']),
+        dict(name='eth0', carrier=1, operstate='up'),
+        dict(name='eth0.1', carrier=1, operstate='up'),
+        dict(name='eth0.2', carrier=1, operstate='up'),
+    ],
+    'route': ROUTE_BR,
+    'want': 'eth0.2', 'source': 'uci_wan', 'is_pppoe': False,
+})
+
+# S3: PPPoE 跑在 VLAN 上且 pppoe-wan 尚未创建
+cases.append({
+    'name': 'S3a PPPoE VLAN 未拨通（device=eth0.2）',
+    'network': NET_PPPOE_VLAN,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['eth0.1']),
+        dict(name='eth0', carrier=1, operstate='up'),
+        dict(name='eth0.1', carrier=1, operstate='up'),
+        dict(name='eth0.2', carrier=1, operstate='up'),
+    ],
+    'route': ROUTE_BR,
+    'want': 'pppoe-wan', 'source': 'pppoe_uci', 'is_pppoe': True,
+})
+cases.append({
+    'name': 'S3b PPPoE VLAN 未拨通（device=wan.41）',
+    'network': NET_PPPOE_VLAN_41,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['eth0.1']),
+        dict(name='eth0', carrier=1, operstate='up'),
+        dict(name='eth0.1', carrier=1, operstate='up'),
+        dict(name='wan.41', carrier=1, operstate='up'),
+    ],
+    'route': ROUTE_BR,
+    'want': 'pppoe-wan', 'source': 'pppoe_uci', 'is_pppoe': True,
+})
+
+# S4: 手工/热插拔 PPPoE
+cases.append({
+    'name': 'S4 手工 PPPoE 接口存在（无 UCI wan）',
+    'network': NETWORK_LAN_ONLY,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['eth0']),
+        dict(name='eth0', carrier=1, operstate='up'),
+        dict(name='pppoe-wan', carrier=1, operstate='up'),
+    ],
+    'route': ROUTE_BR,
+    'want': 'pppoe-wan', 'source': 'pppoe_iface', 'is_pppoe': True,
+})
+
+# S5: USB/4G/WWAN 网卡
+for _ifname in ('usb0', 'wwan0', 'eth2'):
+    cases.append({
+        'name': 'S5 USB/蜂窝 WAN（%s）' % _ifname,
+        'network': NETWORK_LAN_ONLY,
+        'ifaces': [
+            dict(name='lo', carrier=1, operstate='unknown'),
+            dict(name='br-lan', carrier=1, operstate='up', brif=['eth0']),
+            dict(name='eth0', carrier=1, operstate='up'),
+            dict(name=_ifname, carrier=1, operstate='up'),
+        ],
+        'route': ROUTE_BR,
+        'want': _ifname, 'source': 'non_lan_physical',
+        'py_checks': lambda d, _n=_ifname: [
+            ('候选包含 %s' % _n,
+             _n in d.get('candidates', [])),
+        ],
+    })
+
+# S6: 无线中继 WWAN（phy0-ap0 在桥内，phy0-sta0 识别为 WAN）
+_wifi_ifaces = [
+    dict(name='lo', carrier=1, operstate='unknown'),
+    dict(name='br-lan', carrier=1, operstate='up', brif=['phy0-ap0']),
+    dict(name='phy0-ap0', carrier=1, operstate='up'),
+    dict(name='phy0-sta0', carrier=1, operstate='up'),
+]
+cases.append({
+    'name': 'S6a 无线中继 WWAN 物理排除法（phy0-sta0）',
+    'network': NET_NO_ETH0,
+    'ifaces': _wifi_ifaces,
+    'route': ROUTE_BR,
+    'want': 'phy0-sta0', 'source': 'non_lan_physical',
+    'py_checks': lambda d: [
+        ('phy0-ap0 在 lan_members 且不在候选',
+         'phy0-ap0' in d.get('lan_members', [])
+         and 'phy0-ap0' not in d.get('candidates', [])),
+    ],
+})
+cases.append({
+    'name': 'S6b 无线中继 WWAN 默认路由（phy0-sta0）',
+    'network': NET_NO_ETH0,
+    'ifaces': _wifi_ifaces,
+    'route': ROUTE_HEADER + route_line('phy0-sta0'),
+    'want': 'phy0-sta0', 'source': 'default_route',
+})
+
+# S7: x86 多口与 carrier 排序/读取异常
+_x86_ports = ['enp3s0', 'enp4s0', 'enp5s0', 'enp6s0']
+_x86_net = NETWORK_LAN_ONLY
+for _p in _x86_ports[1:]:
+    _x86_net = _x86_net.replace("list ports 'eth0'",
+                                "list ports 'eth0'\n    list ports '%s'" % _p)
+_x86_net = _x86_net.replace("list ports 'eth0'",
+                            "list ports '%s'" % _x86_ports[0])
+cases.append({
+    'name': 'S7a x86 多口 carrier=1 优先选中 enp2s0',
+    'network': _x86_net,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=_x86_ports),
+        dict(name='enp1s0', carrier=0, operstate='down'),
+        dict(name='enp2s0', carrier=1, operstate='up'),
+    ] + [dict(name=n, carrier=1, operstate='up') for n in _x86_ports],
+    'route': ROUTE_BR,
+    'want': 'enp2s0', 'source': 'non_lan_physical',
+})
+
+
+def _break_carrier(sysfs):
+    os.makedirs(os.path.join(sysfs, 'enp9s0', 'carrier'), exist_ok=True)
+
+
+cases.append({
+    'name': 'S7b carrier 读取 OSError 不崩且选中 enp2s0',
+    'network': NETWORK_LAN_ONLY.replace("list ports 'eth0'",
+                                        "list ports 'enp3s0'"),
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['enp3s0']),
+        dict(name='enp3s0', carrier=1, operstate='up'),
+        dict(name='enp2s0', carrier=1, operstate='up'),
+        dict(name='enp9s0'),
+    ],
+    'route': ROUTE_BR,
+    'extra_setup': _break_carrier,
+    'want': 'enp2s0', 'source': 'non_lan_physical',
+})
+
+# S8: 大量虚拟干扰口
+_virtuals = [
+    'wg0', 'wg1', 'docker0', 'br-abcd1234', 'veth9a8b',
+    'tailscale0', 'zt0', 'ztxxxx', 'tun0', 'tap0', 'utun0',
+    'sit0', 'ip6tnl0', 'ip6gre0', 'gre0', 'erspan0',
+    'ifb4eth1', 'dummy0', 'miireg',
+]
+cases.append({
+    'name': 'S8 虚拟干扰口全部过滤（选中 usb0）',
+    'network': NETWORK_LAN_ONLY,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['eth0']),
+        dict(name='eth0', carrier=1, operstate='up'),
+        dict(name='usb0', carrier=1, operstate='up'),
+    ] + [dict(name=n, carrier=1, operstate='up') for n in _virtuals],
+    'route': ROUTE_BR,
+    'want': 'usb0', 'source': 'non_lan_physical',
+    'py_checks': lambda d: [
+        ('candidates 仅 usb0 且无任何虚拟口',
+         d.get('candidates') == ['usb0']
+         and not (set(d.get('candidates', [])) & (set(_virtuals) | {'lo', 'br-lan', 'eth0'}))),
+    ],
+})
+
+# S9: 单网卡防锁死
+cases.append({
+    'name': 'S9 单网卡旁路由/单口 VM 返回 none',
+    'network': NETWORK_LAN_ONLY,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-lan', carrier=1, operstate='up', brif=['eth0']),
+        dict(name='eth0', carrier=1, operstate='up'),
+    ],
+    'route': ROUTE_BR,
+    'want': '', 'source': 'none', 'is_pppoe': False,
+    'py_checks': lambda d: [
+        ('reason 文案符合约定',
+         d.get('reason') == '未检测到独立 WAN 口（当前物理网卡均在 LAN 桥内）'),
+        ('绝不返回 br-lan/pppoe-wan',
+         d.get('wan_if') not in ('br-lan', 'pppoe-wan')),
+    ],
+})
+
+# S10: UCI 脏配置防锁死
+for _dirty_dev in ('br-lan', 'eth0'):
+    cases.append({
+        'name': 'S10 UCI wan.device=%s 脏配置降级' % _dirty_dev,
+        'network': NETWORK_DHCP.replace("option device 'eth1'",
+                                        "option device '%s'" % _dirty_dev),
+        'ifaces': STD_IFACES,
+        'route': ROUTE_BR,
+        'want': 'eth1', 'source': 'non_lan_physical',
+        'py_checks': lambda d: [
+            ('未采用脏 device 且 source 非 uci_wan',
+             d.get('source') != 'uci_wan'
+             and d.get('wan_if') not in ('br-lan', 'eth0')),
+        ],
+    })
+
+# S11: 自定义 LAN 桥名 br-home
+_br_home_net = (NETWORK_LAN_ONLY
+                .replace("option name 'br-lan'", "option name 'br-home'")
+                .replace("option device 'br-lan'", "option device 'br-home'")
+                .replace("list ports 'eth0'",
+                         "list ports 'eth0'\n    list ports 'eth1'"))
+cases.append({
+    'name': 'S11 自定义 LAN 桥 br-home 排除桥及成员口',
+    'network': _br_home_net,
+    'ifaces': [
+        dict(name='lo', carrier=1, operstate='unknown'),
+        dict(name='br-home', carrier=1, operstate='up', brif=['eth0']),
+        dict(name='eth0', carrier=1, operstate='up'),
+        dict(name='eth1', carrier=1, operstate='up'),
+        dict(name='eth2', carrier=1, operstate='up'),
+    ],
+    'route': ROUTE_HEADER + route_line('br-home'),
+    'lan_if': 'br-home',
+    'want': 'eth2', 'source': 'non_lan_physical',
+    'py_checks': lambda d: [
+        ('lan_members 并集为 eth0/eth1', d.get('lan_members') == ['eth0', 'eth1']),
+        ('candidates 仅 eth2', d.get('candidates') == ['eth2']),
+    ],
+})
+
+# S12: 光口 sfp0 + 仅 wan6 逻辑段
+_s12_net = NETWORK_LAN_ONLY + (
+    "\nconfig interface 'wan6'\n"
+    "    option device 'eth9'\n"
+    "    option proto 'dhcpv6'\n")
+_s12_ifaces = [
+    dict(name='lo', carrier=1, operstate='unknown'),
+    dict(name='br-lan', carrier=1, operstate='up', brif=['eth0']),
+    dict(name='eth0', carrier=1, operstate='up'),
+    dict(name='sfp0', carrier=1, operstate='up'),
+]
+cases.append({
+    'name': 'S12a 光口 sfp0 且忽略 wan6 逻辑段（物理排除法）',
+    'network': _s12_net,
+    'ifaces': _s12_ifaces,
+    'route': ROUTE_BR,
+    'want': 'sfp0', 'source': 'non_lan_physical',
+    'py_checks': lambda d: [
+        ('wan6 逻辑节未当成 WAN 接口',
+         d.get('source') != 'uci_wan' and d.get('wan_if') == 'sfp0'),
+    ],
+})
+cases.append({
+    'name': 'S12b 光口 sfp0 且忽略 wan6 逻辑段（默认路由）',
+    'network': _s12_net,
+    'ifaces': _s12_ifaces,
+    'route': ROUTE_HEADER + route_line('sfp0'),
+    'want': 'sfp0', 'source': 'default_route',
+})
+
+for _case in cases:
+    _run_case(_case)
+
+shutil.rmtree(_setup_tmp, ignore_errors=True)
 
 print()
 print('=' * 60)

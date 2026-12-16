@@ -12,7 +12,8 @@ import shlex
 
 _VIRTUAL_PREFIXES = (
     'wg', 'docker', 'veth', 'virbr', 'tun', 'tap',
-    'sit', 'gre', 'ip6tnl', 'ifb', 'teql', 'br-',
+    'sit', 'gre', 'ip6tnl', 'ip6gre', 'erspan', 'ifb', 'teql', 'br-',
+    'tailscale', 'zt', 'utun', 'dummy', 'miireg',
 )
 _IFACE_RE = re.compile(r'^[A-Za-z0-9_.-]{1,32}$')
 _SECTION_RE = re.compile(r'^config\s+(\S+)(?:\s+(.*))?$')
@@ -129,6 +130,39 @@ def _iface_rank(sys_net_dir, name):
     return 2
 
 
+def _is_preferred_wan_name(name):
+    n = (name or '').strip()
+    return n == 'wan' or (n.startswith('wan') and len(n) > 3 and n[3:].isdigit())
+
+
+def _is_dsa_master(sys_net_dir, name):
+    """识别 DSA/交换机父口，避免 eth0 被第 4 级按字典序误选成 WAN。"""
+    full = os.path.join(sys_net_dir, name)
+    try:
+        entries = os.listdir(full)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.startswith('upper_'):
+            return True
+    try:
+        peers = os.listdir(sys_net_dir)
+    except OSError:
+        peers = []
+    lower_name = 'lower_' + name
+    for peer in peers:
+        if peer == name:
+            continue
+        if os.path.lexists(os.path.join(sys_net_dir, peer, lower_name)):
+            return True
+    if name == 'eth0':
+        for peer in peers:
+            if peer != name and (peer == 'wan'
+                                 or re.fullmatch(r'(?:lan|wan)[0-9]+', peer)):
+                return True
+    return False
+
+
 def _physical_candidates(sys_net_dir, lan_if, lan_members):
     try:
         names = os.listdir(sys_net_dir)
@@ -144,8 +178,13 @@ def _physical_candidates(sys_net_dir, lan_if, lan_members):
         # 桥设备自身不可能是独立 WAN 物理口（br- 前缀通常已排除，这里兜底）。
         if os.path.isdir(os.path.join(full, 'brif')):
             continue
+        if _is_dsa_master(sys_net_dir, n):
+            continue
         cands.append(n)
     cands.sort(key=lambda n: (_iface_rank(sys_net_dir, n), n))
+    preferred = [n for n in cands if _is_preferred_wan_name(n)]
+    if preferred:
+        cands = preferred + [n for n in cands if not _is_preferred_wan_name(n)]
     return cands
 
 
@@ -208,7 +247,8 @@ def detect_wan_interface(lan_if='br-lan',
     # 优先级 3：内核默认路由出口（排除 LAN/桥成员/虚拟口）
     for route_dev in _default_route_ifaces(proc_route_path):
         if (route_dev and _IFACE_RE.match(route_dev)
-                and not is_excluded_interface(route_dev, lan_if, lan_members)):
+                and not is_excluded_interface(route_dev, lan_if, lan_members)
+                and not _is_dsa_master(sys_net_dir, route_dev)):
             return result(route_dev, 'default_route',
                           f'内核默认路由出口为 {route_dev}')
 

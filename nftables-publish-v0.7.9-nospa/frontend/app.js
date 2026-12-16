@@ -711,10 +711,12 @@ function app() {
         this.knockNotify.webhook_secret = '';
       }
       this.pwModal = { show: false, old_password: '', new_password: '', confirm_password: '', loading: false, error: '' };
-      this.wg.qrModal = {
-        show: false, loading: false, error: '',
-        peer_id: '', peer_name: '', client_conf: '', qr_data_uri: '',
-      };
+      if (this.wg && this.wg.qrModal) {
+        this.wg.qrModal = {
+          show: false, loading: false, error: '',
+          peer_id: '', peer_name: '', client_conf: '', qr_data_uri: '',
+        };
+      }
     },
 
     async loadAllData() {

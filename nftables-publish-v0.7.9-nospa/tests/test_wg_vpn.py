@@ -1303,6 +1303,31 @@ for _plat in ("openwrt", "linux_server"):
                   "rc=%s stderr=%s" % (
                       _pr.returncode, (_pr.stderr or "").strip()[:240]))
 
+# WG direct 模式停机隐身输出链（SPA 关闭时也要注入；knock_required 不注入）
+for _plat in ("openwrt", "linux_server"):
+    _oif = "oifname $WAN_IF" if _plat == "openwrt" else 'oifname != "lo"'
+    _wd = dict(_vars(_plat), WG_ENABLED="true", WG_IFACE="wg0",
+               WG_PORT="51820", WG_SUBNET="10.66.0.0/24",
+               WG_ACCESS_MODE="direct")
+    _wdir = template_engine.generate_rules(_wd, {})
+    check("%s WG direct + SPA 关闭时注入单条 output_spa_stealth" % _plat,
+          _wdir.count("chain output_spa_stealth {") == 1
+          and ('%s icmp type destination-unreachable icmp code port-unreachable '
+               'drop comment "spa-stealth-v4"' % _oif) in _wdir
+          and ('%s icmpv6 type destination-unreachable icmpv6 code '
+               'port-unreachable drop comment "spa-stealth-v6"' % _oif) in _wdir,
+          "count=%s" % _wdir.count("chain output_spa_stealth {"))
+    _wknr = template_engine.generate_rules(
+        dict(_wd, WG_ACCESS_MODE="knock_required"), {})
+    check("%s WG knock_required + SPA 关闭时不注入 output_spa_stealth" % _plat,
+          "output_spa_stealth" not in _wknr)
+    _wbothr = template_engine.generate_rules(
+        dict(_wd, SPA_ENABLED="true", SPA_PORT="62201"), {})
+    check("%s SPA + WG direct 同时开启只注入一条 output_spa_stealth" % _plat,
+          _wbothr.count("chain output_spa_stealth {") == 1
+          and 'comment "spa-fwknop-v4"' in _wbothr
+          and 'comment "wg-vpn' in _wbothr)
+
 
 # ══════════════════════════════════════════════════════════════════════
 sec("7. /api/wg/* 端到端（鉴权、保存、设备、状态、配置、删除）")

@@ -1277,7 +1277,7 @@ _wan_iface_is_virtual() {
         ''|lo) return 0 ;;
     esac
     case "$1" in
-        wg*|docker*|veth*|virbr*|tun*|tap*|sit*|gre*|ip6tnl*|ifb*|teql*|br-*) return 0 ;;
+        wg*|docker*|veth*|virbr*|tun*|tap*|sit*|gre*|ip6tnl*|ip6gre*|erspan*|ifb*|teql*|br-*|tailscale*|zt*|utun*|dummy*|miireg*) return 0 ;;
     esac
     return 1
 }
@@ -1289,6 +1289,42 @@ _wan_iface_is_excluded() {
     case " $_members " in
         *" $_name "*) return 0 ;;
     esac
+    return 1
+}
+
+_wan_iface_is_preferred_wan() {
+    case "$1" in
+        wan) return 0 ;;
+        wan*)
+            case "${1#wan}" in
+                ''|*[!0-9]*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+_wan_iface_is_dsa_master() {
+    local sys_net="$1" name="$2" _e _peer
+    for _e in "$sys_net/$name"/upper_*; do
+        if [ -e "$_e" ] || [ -L "$_e" ]; then return 0; fi
+    done
+    for _peer in "$sys_net"/*; do
+        [ -d "$_peer" ] || continue
+        if [ "${_peer##*/}" = "$name" ]; then continue; fi
+        if [ -e "$_peer/lower_$name" ] || [ -L "$_peer/lower_$name" ]; then
+            return 0
+        fi
+    done
+    if [ "$name" = "eth0" ]; then
+        for _peer in "$sys_net"/*; do
+            [ -d "$_peer" ] || continue
+            case "${_peer##*/}" in
+                wan|lan[0-9]*|wan[0-9]*) return 0 ;;
+            esac
+        done
+    fi
     return 1
 }
 
@@ -1424,8 +1460,10 @@ EOF
         while read -r _iface _dest _rest; do
             if [ -n "$_iface" ] && [ "$_dest" = "00000000" ]; then
                 if ! _wan_iface_is_excluded "$_iface" "$lan_iface" "$members"; then
-                    printf '%s\n' "$_iface"
-                    return 0
+                    if ! _wan_iface_is_dsa_master "$sys_net" "$_iface"; then
+                        printf '%s\n' "$_iface"
+                        return 0
+                    fi
                 fi
             fi
         done < "$proc_route"
@@ -1437,6 +1475,7 @@ EOF
             if [ ! -d "$sys_net/$_name" ]; then continue; fi
             if _wan_iface_is_excluded "$_name" "$lan_iface" "$members"; then continue; fi
             if [ -d "$sys_net/$_name/brif" ]; then continue; fi
+            if _wan_iface_is_dsa_master "$sys_net" "$_name"; then continue; fi
             _carrier='' _oper=''
             if [ -r "$sys_net/$_name/carrier" ]; then
                 _carrier="$(cat "$sys_net/$_name/carrier" 2>/dev/null || true)"
@@ -1447,6 +1486,7 @@ EOF
             if [ "$_carrier" = "1" ]; then _rank=0
             elif [ "$_oper" = "up" ]; then _rank=1
             else _rank=2; fi
+            if ! _wan_iface_is_preferred_wan "$_name"; then _rank=$((_rank + 3)); fi
             if [ "$_rank" -lt "$best_rank" ]; then best="$_name"; best_rank="$_rank"; fi
         done
     fi
