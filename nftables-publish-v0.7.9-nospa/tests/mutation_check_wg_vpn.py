@@ -284,6 +284,16 @@ def api_wg_config_get():
                         wg_vpn.apply_interface(clean, secrets)
                         applied = True""")]),
 
+    ('W19 OpenWrt forward 的 wg-vpn-fwd 注入退回 hook + 1（排到黑名单之前）',
+     TPL_ENGINE,
+     [("        # 3) forward 链放行 wg 接口进出（必须排在黑名单与 invalid drop 之后）\n        span_fwd = _find_chain_span(lines, 'forward')\n        if span_fwd is not None:\n            anchor = _find_line_containing(\n                lines, span_fwd, 'ct state invalid drop')\n            if anchor is None:\n                anchor = _find_line_containing(\n                    lines, span_fwd,\n                    'ct state { established, related } accept')\n            if anchor is None:\n                anchor = _find_line_containing(\n                    lines, span_fwd, '[BLACKLIST6-FWD]')\n            if anchor is not None:",
+       "        # 3) forward 链放行 wg 接口进出（必须排在黑名单与 invalid drop 之后）\n        span_fwd = _find_chain_span(lines, 'forward')\n        if span_fwd is not None:\n            anchor = _find_line_containing(\n                lines, span_fwd, 'type filter hook forward')\n            if anchor is not None:")]),
+
+    ('W20 OpenWrt forward 的 wg-vpn-fwd 注入优先排到 established accept 之后（落到 invalid drop 之前）',
+     TPL_ENGINE,
+     [("            anchor = _find_line_containing(\n                lines, span_fwd, 'ct state invalid drop')\n            if anchor is None:\n                anchor = _find_line_containing(\n                    lines, span_fwd,\n                    'ct state { established, related } accept')",
+       "            anchor = _find_line_containing(\n                lines, span_fwd,\n                'ct state { established, related } accept')\n            if anchor is None:\n                anchor = _find_line_containing(\n                    lines, span_fwd, 'ct state invalid drop')")]),
+
     ('W18 删除设备时不清理密钥文件（私钥/PSK 残留）',
      APP_PY,
      [("""        if peer_id in secrets.get('peers', {}):

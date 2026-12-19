@@ -271,13 +271,20 @@ def _inject_wg_rules(template, variables):
                 insertions.append((lan_jump, [
                     '        iifname "%s" accept comment "wg-vpn-input"' % iface,
                 ]))
-        # 3) forward 链放行 wg 接口进出
+        # 3) forward 链放行 wg 接口进出（必须排在黑名单与 invalid drop 之后）
         span_fwd = _find_chain_span(lines, 'forward')
         if span_fwd is not None:
-            hook = _find_line_containing(lines, span_fwd,
-                                         'type filter hook forward')
-            if hook is not None:
-                insertions.append((hook + 1, [
+            anchor = _find_line_containing(
+                lines, span_fwd, 'ct state invalid drop')
+            if anchor is None:
+                anchor = _find_line_containing(
+                    lines, span_fwd,
+                    'ct state { established, related } accept')
+            if anchor is None:
+                anchor = _find_line_containing(
+                    lines, span_fwd, '[BLACKLIST6-FWD]')
+            if anchor is not None:
+                insertions.append((anchor + 1, [
                     '        iifname "%s" accept comment "wg-vpn-fwd-in"' % iface,
                     '        oifname "%s" ct state established,related accept comment "wg-vpn-fwd-out"' % iface,
                 ]))
@@ -454,6 +461,151 @@ def _apply_knock_protocol(template, protocol):
     return '\n'.join(out)
 
 
+_TOTP_KNOCK_GROUP_RE = re.compile(
+    r'\{\s*\$KNOCK1_PORT\s*,\s*\$KNOCK2_PORT\s*,\s*'
+    r'\$KNOCK3_PORT\s*,\s*\$KNOCK4_PORT\s*\}')
+_TOTP_KNOCK_SINGLE_RE = re.compile(r'\$KNOCK([1-4])_PORT(?![A-Za-z0-9_])')
+
+
+def _parse_totp_ports(raw, name):
+    s = str(raw or '').strip()
+    if not s:
+        print('[WARN] %s 为空，TOTP 动态敲门集合未注入' % name, flush=True)
+        return None
+    ports = []
+    for tok in s.split(','):
+        t = tok.strip()
+        if not t or not (t.isascii() and t.isdigit()) or len(t) > 5:
+            print('[WARN] %s 非法，TOTP 动态敲门集合未注入' % name, flush=True)
+            return None
+        n = int(t)
+        if not 1 <= n <= 65535:
+            print('[WARN] %s 越界，TOTP 动态敲门集合未注入' % name, flush=True)
+            return None
+        if n not in ports:
+            ports.append(n)
+    if not ports:
+        print('[WARN] %s 为空，TOTP 动态敲门集合未注入' % name, flush=True)
+        return None
+    ports.sort()
+    return ports
+
+
+def _apply_totp_knock_mode(template, variables):
+    """TOTP 动态端口敲门：注入 5 个内核 set 并把敲门端口引用换成 @set。
+
+    默认关闭时原样返回 —— 渲染结果必须与改动前逐字节一致。
+    开启时只改受控表内的非注释行，define 行不受影响。
+    """
+    if str(variables.get('TOTP_KNOCK_ENABLED') or '').strip().lower() != 'true':
+        return template
+    sets = {}
+    for key, var_name in (('all', 'TOTP_ALL_PORTS'),
+                          ('k1', 'TOTP_K1_PORTS'),
+                          ('k2', 'TOTP_K2_PORTS'),
+                          ('k3', 'TOTP_K3_PORTS'),
+                          ('k4', 'TOTP_K4_PORTS')):
+        ports = _parse_totp_ports(variables.get(var_name), var_name)
+        if ports is None:
+            return template
+        sets[key] = ports
+    spec = _spa_chain_spec(template)
+    if spec is None:
+        print('[WARN] 模板里认不出受控表名，TOTP 动态敲门集合未注入', flush=True)
+        return template
+    table_line = spec[0]
+    lines = template.split('\n')
+    try:
+        table_idx = lines.index(table_line)
+    except ValueError:
+        print('[WARN] 模板里找不到表定义行，TOTP 动态敲门集合未注入', flush=True)
+        return template
+    table_close = _find_table_close_line(lines, table_idx)
+    if table_close is None:
+        print('[WARN] 模板里找不到表结束花括号，TOTP 动态敲门集合未注入', flush=True)
+        return template
+    for i in range(table_idx + 1, table_close):
+        line = lines[i]
+        if line.lstrip().startswith('#') or '$KNOCK' not in line:
+            continue
+        line = _TOTP_KNOCK_GROUP_RE.sub('@totp_knock_all', line)
+        line = _TOTP_KNOCK_SINGLE_RE.sub(
+            lambda m: '@totp_knock' + m.group(1), line)
+        lines[i] = line
+    block_lines = []
+    for set_name, key in (('totp_knock_all', 'all'),
+                          ('totp_knock1', 'k1'),
+                          ('totp_knock2', 'k2'),
+                          ('totp_knock3', 'k3'),
+                          ('totp_knock4', 'k4')):
+        elems = ', '.join(str(p) for p in sets[key])
+        block_lines.extend([
+            '    set %s {' % set_name,
+            '        type inet_service;',
+            '        flags interval;',
+            '        elements = { %s }' % elems,
+            '    }',
+        ])
+    lines[table_close:table_close] = block_lines
+    return '\n'.join(lines)
+
+
+def _inject_standalone_public_rules(template, variables):
+    """独立反代 public_direct 端口：在敲门跳转之前直接放行。
+
+    STANDALONE_PUBLIC_TCP_PORTS 为空时**原样返回** —— 没有启用公网直放
+    规则时渲染结果必须与改动前逐字节一致。
+
+    插入位置：目标链（OpenWrt input_wan / 云主机 input）中的敲门跳转行
+    之前 —— 黑名单与国外 IP 拦截在链里更靠前，因此仍然先于直放生效。
+    """
+    raw = str(variables.get('STANDALONE_PUBLIC_TCP_PORTS') or '').strip()
+    if not raw:
+        return template
+    ports = []
+    for tok in raw.split(','):
+        s = tok.strip()
+        if not (s.isascii() and s.isdigit()) or len(s) > 5:
+            print('[WARN] STANDALONE_PUBLIC_TCP_PORTS 非法，独立反代直放规则未注入',
+                  flush=True)
+            return template
+        n = int(s)
+        if n < 1 or n > 65535:
+            print('[WARN] STANDALONE_PUBLIC_TCP_PORTS 越界，独立反代直放规则未注入',
+                  flush=True)
+            return template
+        if n not in ports:
+            ports.append(n)
+    if not ports:
+        return template
+    ports.sort()
+    spec = _spa_chain_spec(template)
+    if spec is None:
+        print('[WARN] 模板里认不出受控表名，独立反代直放规则未注入', flush=True)
+        return template
+    _table_line, chain_name, jump4, jump6 = spec
+    lines = template.split('\n')
+    span = _find_chain_span(lines, chain_name)
+    if span is None:
+        print('[WARN] 模板里找不到 %s 链，独立反代直放规则未注入' % chain_name,
+              flush=True)
+        return template
+    idx = _find_jump_in_span(lines, span, jump4)
+    if idx is None:
+        idx = _find_jump_in_span(lines, span, jump6)
+    if idx is None:
+        print('[WARN] %s 链里找不到敲门跳转行，独立反代直放规则未注入' % chain_name,
+              flush=True)
+        return template
+    if len(ports) == 1:
+        expr = 'tcp dport %d' % ports[0]
+    else:
+        expr = 'tcp dport { ' + ', '.join(str(p) for p in ports) + ' }'
+    rule = '        %s accept comment "standalone-rp-public"' % expr
+    lines[idx:idx] = [rule]
+    return '\n'.join(lines)
+
+
 def generate_rules(variables, log_switches, list_elements=None):
     """
     根据变量和日志开关生成最终规则。
@@ -485,6 +637,13 @@ def generate_rules(variables, log_switches, list_elements=None):
     # 敲门协议：tcp 时把敲门规则从 UDP 换成 TCP（只匹配纯 SYN）。
     # udp（缺省）时这里是空操作 ⇒ 渲染结果与改动前逐字节一致。
     template = _apply_knock_protocol(template, variables.get('KNOCK_PROTOCOL', 'udp'))
+
+    # TOTP 动态端口敲门：注入 5 个 set 并替换受控敲门链里的端口引用。
+    # 关闭时原样返回，保证默认输出逐字节不变。
+    template = _apply_totp_knock_mode(template, variables)
+
+    # 独立反代 public_direct 端口：在敲门跳转之前放行（空串时原样返回）。
+    template = _inject_standalone_public_rules(template, variables)
 
     # 0. 处理中国IP拦截开关（在日志开关之前，因为日志开关依赖这些行）
     if variables.get("CHINA_IP_BLOCK") == "true":

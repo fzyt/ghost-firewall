@@ -1111,8 +1111,10 @@ _conf = spa_fwknop.validate_spa_config(
 # M7：fwknoprc 使用上游真实键名
 _rc = spa_fwknop.build_fwknoprc(_conf, KEYS)
 for _token in ("[default]",
+               "[ghost-firewall]",
                "SPA_SERVER <服务器地址>",
                "SPA_SERVER_PORT 62201",
+               "SPA_SERVER_PROTO udp",
                "ACCESS tcp/8443",
                "ALLOW_IP source",
                "KEY_BASE64 " + KEYS["key_b64"],
@@ -1121,6 +1123,11 @@ for _token in ("[default]",
                "HMAC_DIGEST_TYPE sha256",
                "DIGEST_TYPE sha256"):
     check("M7：fwknoprc 包含 %s" % _token.split(" ")[0], _token in _rc)
+check("M7：fwknoprc 顶部保留空 [default] 全局节，具体配置在具名节 [ghost-firewall]",
+      _rc.startswith("[default]\n\n[ghost-firewall]\n"))
+check("M7：validate_spa_stanza 空值/default 回落 ghost-firewall",
+      spa_fwknop.validate_spa_stanza("") == "ghost-firewall"
+      and spa_fwknop.validate_spa_stanza("default") == "ghost-firewall")
 check("M7：fwknoprc 不再使用错误的 ENCRYPTION_KEY_BASE64 / SPA_PORT 键名",
       "ENCRYPTION_KEY_BASE64" not in _rc
       and "\nSPA_PORT " not in "\n" + _rc)
@@ -1131,8 +1138,8 @@ check("M7：未生成密钥时 fwknoprc 不回显真实密钥",
 
 # M7：客户端命令使用上游真实参数
 _cmd = spa_fwknop.build_client_command(_conf)
-check("M7：客户端命令含 fwknop -n default --rc-file ~/.fwknoprc",
-      "fwknop -n default --rc-file ~/.fwknoprc" in _cmd)
+check("M7：客户端命令含 fwknop -n ghost-firewall --rc-file ~/.fwknoprc",
+      "fwknop -n ghost-firewall --rc-file ~/.fwknoprc" in _cmd)
 check("M7：显式命令行使用 -A/-s/-D/-p/--rc-file",
       ("fwknop -A tcp/8443 -s -D <服务器地址> -p 62201 "
        "--rc-file ~/.fwknoprc") in _cmd)
@@ -1285,12 +1292,14 @@ check("M7：API 返回的 fwknoprc 使用上游键名并带两把新密钥",
       "KEY_BASE64 " + _key_plain in _gd_rc
       and "HMAC_KEY_BASE64 " + _hmac_plain in _gd_rc
       and "USE_HMAC Y" in _gd_rc
+      and _gd_rc.startswith("[default]\n\n[ghost-firewall]\n")
       and "SPA_SERVER <服务器地址>" in _gd_rc
       and "SPA_SERVER_PORT 62201" in _gd_rc
+      and "SPA_SERVER_PROTO udp" in _gd_rc
       and "HMAC_DIGEST_TYPE sha256" in _gd_rc
       and "DIGEST_TYPE sha256" in _gd_rc)
 check("M7：API 返回的客户端命令参数正确",
-      "fwknop -n default --rc-file ~/.fwknoprc" in _gd_cmd
+      "fwknop -n ghost-firewall --rc-file ~/.fwknoprc" in _gd_cmd
       and "-A tcp/8443 -s -D <服务器地址> -p 62201" in _gd_cmd)
 check("生成密钥的密钥文件权限 0600",
       os.path.exists(SPA_SECRET)
@@ -1839,7 +1848,7 @@ else:
             _write_live_fwknoprc(
                 _rc1, {"port": _port1, "source_ip_mode": "source_only"}, KEYS)
             _p1 = subprocess.run(
-                [_FWKNOP_BIN, "-A", "tcp/8443", "-s", "-D", "127.0.0.1",
+                [_FWKNOP_BIN, "-n", "ghost-firewall", "-A", "tcp/8443", "-s", "-D", "127.0.0.1",
                  "-p", str(_port1), "--rc-file", _rc1],
                 capture_output=True, text=True, timeout=20, env=_fwk_env)
             _got1 = _wait_until(lambda: bool(_res1), 5.0)
@@ -1868,7 +1877,7 @@ else:
             _write_live_fwknoprc(
                 _rc2, {"port": _port2, "source_ip_mode": "strict_match"}, KEYS)
             _p2 = subprocess.run(
-                [_FWKNOP_BIN, "-A", "tcp/8443", "-a", "127.0.0.1",
+                [_FWKNOP_BIN, "-n", "ghost-firewall", "-A", "tcp/8443", "-a", "127.0.0.1",
                  "-D", "127.0.0.1", "-p", str(_port2), "--rc-file", _rc2],
                 capture_output=True, text=True, timeout=20, env=_fwk_env)
             _got2 = _wait_until(lambda: bool(_res2), 5.0)
@@ -1898,7 +1907,7 @@ else:
                 _rc3s, {"port": _port3s, "source_ip_mode": "strict_match"},
                 KEYS)
             _p3s = subprocess.run(
-                [_FWKNOP_BIN, "-A", "tcp/8443", "-a", "203.0.113.5",
+                [_FWKNOP_BIN, "-n", "ghost-firewall", "-A", "tcp/8443", "-a", "203.0.113.5",
                  "-D", "127.0.0.1", "-p", str(_port3s), "--rc-file", _rc3s],
                 capture_output=True, text=True, timeout=20, env=_fwk_env)
             _got3s = _wait_until(lambda: bool(_res3s), 5.0)
@@ -1923,7 +1932,7 @@ else:
                 _rc3p, {"port": _port3p, "source_ip_mode": "packet_ip"},
                 KEYS, allow_fill="203.0.113.5")
             _p3p = subprocess.run(
-                [_FWKNOP_BIN, "-A", "tcp/8443", "-a", "203.0.113.5",
+                [_FWKNOP_BIN, "-n", "ghost-firewall", "-A", "tcp/8443", "-a", "203.0.113.5",
                  "-D", "127.0.0.1", "-p", str(_port3p), "--rc-file", _rc3p],
                 capture_output=True, text=True, timeout=20, env=_fwk_env)
             _got3p = _wait_until(lambda: bool(_res3p), 5.0)

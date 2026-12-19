@@ -12,6 +12,8 @@ import spa_fwknop
 import wg_vpn
 import qr_svg
 import wan_detect
+import standalone_proxy
+import totp_knock
 
 # ======================= 认证配置 =======================
 AUTH_PASSWORD_FILE = os.environ.get(
@@ -1050,6 +1052,8 @@ DEFAULT_CONFIG = {
     "knock_notify": dict(knock_notify.DEFAULT_NOTIFY_CONFIG),
     # SPA 单包授权（fwknop 兼容）。密钥单独存 0600 文件，这里只放开关与参数。
     "spa": dict(spa_fwknop.DEFAULT_SPA_CONFIG),
+    # TOTP 动态端口敲门。密钥单独存 0600 文件，这里只放开关与参数。
+    "totp_knock": dict(totp_knock.DEFAULT_TOTP_KNOCK_CONFIG),
     # WireGuard VPN。密钥/PSK 单独存 0600 文件，这里只放开关与参数。
     "wg_vpn": dict(wg_vpn.DEFAULT_WG_CONFIG, peers=[]),
     # ── v0.8.0 新增：部署模式 + 认证网关 ──────────────────────────
@@ -2286,12 +2290,25 @@ def validate_config(cfg):
         except spa_fwknop.SpaError as e:
             errs.append(f"spa 配置非法: {e}")
 
+    # TOTP 动态端口敲门配置校验
+    if isinstance(cfg.get('totp_knock'), dict):
+        try:
+            totp_knock.validate_totp_knock_config(cfg['totp_knock'], cfg)
+        except totp_knock.TotpKnockError as e:
+            errs.append(f"totp_knock 配置非法: {e}")
+
     # WireGuard VPN 配置校验（端口冲突、接口名注入、地址/名称等）
     if isinstance(cfg.get('wg_vpn'), dict):
         try:
             wg_vpn.validate_wg_config(cfg['wg_vpn'], cfg)
         except wg_vpn.WgError as e:
             errs.append(f"wg_vpn 配置非法: {e}")
+
+    # 独立反代配置校验（字段合法性、端口冲突、证书引用）
+    try:
+        standalone_proxy.validate_standalone_proxy(cfg, https_port=HTTPS_PORT)
+    except standalone_proxy.StandaloneProxyError as e:
+        errs.append(f"standalone_proxy 配置非法: {e}")
 
     # ------------------------------------------------------------------
     # 认证网关主域名与「禁止 IP / 未知域名直连」
@@ -2972,6 +2989,11 @@ def config_to_variables(config):
                 if _is_port(port):
                     all_tcp.add(int(port))
 
+    # 独立反代：敲门直连模式的监听端口并入 @tcp_services，
+    # 敲门成功后 @allowed4 才能访问这些端口。
+    for _sp_port in standalone_proxy.knock_tcp_ports(config):
+        all_tcp.add(_sp_port)
+
     # 云服务器：SSH 端口也要进 tcp_services —— 敲门成功后 @allowed4 才能
     # 连上 SSH（server_ssh_open=False 时这是唯一的 SSH 通路）。
     #
@@ -3005,6 +3027,12 @@ def config_to_variables(config):
 
     # SPA 单包授权配置（非法值由 merge_spa_config 回落默认值）。
     spa_conf = spa_fwknop.merge_spa_config(config)
+    totp_conf = totp_knock.merge_totp_knock_config(config)
+    _knock_protocol = ("tcp" if str(config.get("knock_protocol", "udp")).strip().lower() == "tcp"
+                       else "udp")
+    if totp_conf.get("enabled") and totp_conf.get("mode") == "draytek_totp":
+        # iOS PortKnock (DrayTek TOTP) 追加的动态端口固定发 TCP 纯 SYN。
+        _knock_protocol = "tcp"
 
     variables = {
         "WAN_IF": f'"{_safe_iface(config.get("wan_if"), "pppoe-wan")}"',
@@ -3020,8 +3048,7 @@ def config_to_variables(config):
         "KNOCK3_PORT": str(_safe_port(config.get("knock3_port", 3), 3)),
         "KNOCK4_PORT": str(_safe_port(config.get("knock4_port", 4), 4)),
         # 敲门协议：只有 tcp 会切换规则，其它一律按 udp 处理。
-        "KNOCK_PROTOCOL": ("tcp" if str(config.get("knock_protocol", "udp")).strip().lower() == "tcp"
-                           else "udp"),
+        "KNOCK_PROTOCOL": _knock_protocol,
         # SPA 单包授权：渲染层据此在敲门跳转前插一行限速放行规则。
         # 端口非法时给空串 ⇒ 渲染层不注入（fail-closed，不生成坏规则）。
         "SPA_ENABLED": ("true" if spa_conf.get("enabled") else "false"),
@@ -3048,7 +3075,11 @@ def config_to_variables(config):
                         else "openwrt"),
         # 运行平台（openwrt / linux_server）。决定用哪张模板。
         "PLATFORM": platform_mode.get_platform(config),
+        # 独立反代 public_direct 端口（逗号分隔）；空串时渲染层不做任何改动。
+        "STANDALONE_PUBLIC_TCP_PORTS": ", ".join(
+            str(p) for p in standalone_proxy.public_direct_tcp_ports(config)),
     }
+    variables.update(totp_knock.get_render_variables(config))
 
     # 服务器 SSH 直放规则（只有云服务器模板里有这个占位符；
     # OpenWrt 模板没有 ⇒ 那边完全不受影响）
@@ -3582,9 +3613,10 @@ def post_config():
     ignored = []
     readonly_hits = []
     rp_hits = []
+    standalone_hits = []
 
     def _mutate(cfg):
-        nonlocal old_cfg, risks, ignored, readonly_hits, rp_hits
+        nonlocal old_cfg, risks, ignored, readonly_hits, rp_hits, standalone_hits
         old_cfg = cfg
         cur_rev = _config_rev(cfg)
         # ── 版本闸：两个分支都在**锁内**（2026-11-21 核实补）────────────
@@ -3627,6 +3659,24 @@ def post_config():
         if rp_hits:
             print(f'[WARN] /api/config 忽略了反代专属字段 {rp_hits}'
                   f'（只能由 /api/reverse-proxy/* 修改）', flush=True)
+
+        # 独立反代配置块同理：只认 /api/standalone-proxy/*。
+        standalone_hits = sorted(k for k in incoming
+                                 if k in STANDALONE_PROXY_OWNED_CONFIG_KEYS)
+        for k in STANDALONE_PROXY_OWNED_CONFIG_KEYS:
+            incoming.pop(k, None)
+        if standalone_hits:
+            print(f'[WARN] /api/config 忽略了独立反代字段 {standalone_hits}'
+                  f'（只能由 /api/standalone-proxy/* 修改）', flush=True)
+
+        # TOTP 动态端口敲门配置块同理：只认 /api/totp-knock/*。
+        totp_hits = sorted(k for k in incoming
+                           if k in TOTP_KNOCK_OWNED_CONFIG_KEYS)
+        for k in TOTP_KNOCK_OWNED_CONFIG_KEYS:
+            incoming.pop(k, None)
+        if totp_hits:
+            print(f'[WARN] /api/config 忽略了 TOTP 敲门字段 {totp_hits}'
+                  f'（只能由 /api/totp-knock/* 修改）', flush=True)
 
         # 网关配置块不归这个端点管，原样剔除。
         #
@@ -3750,6 +3800,7 @@ def post_config():
                  'ignored_gateway_fields': ignored,
                  'ignored_readonly_fields': readonly_hits,
                  'ignored_rp_fields': rp_hits,
+                 'ignored_standalone_fields': standalone_hits,
                  # 新版本号：前端必须换掉手里那份，否则连点两次保存
                  # 第二次会拿旧版本号撞上 CONFIG_STALE
                  'config_rev': _config_rev(new_cfg)},
@@ -4128,6 +4179,10 @@ def preview_rules_changes():
     # 用户在弹窗里看到的「变更」是假的（2026-10-21 .1 事故的形态之一）。
     # config_rev 同理：它只是版本凭据，不是配置。
     for k in RP_OWNED_CONFIG_KEYS:
+        proposed.pop(k, None)
+    for k in STANDALONE_PROXY_OWNED_CONFIG_KEYS:
+        proposed.pop(k, None)
+    for k in TOTP_KNOCK_OWNED_CONFIG_KEYS:
         proposed.pop(k, None)
     proposed.pop('config_rev', None)
     new_cfg.update(proposed)
@@ -5923,6 +5978,16 @@ def _apply_ruleset_locked(config):
         _ensure_ipv6_cron()
     except Exception as e:
         print(f'[WARN] 安装 IPv6 cron 失败: {e}', flush=True)
+    # 7. TOTP 动态敲门开启时立即刷新内核集合，消除保存 TOTP 后
+    #    先应用规则时的短暂 last_error 毛刺。
+    try:
+        totp_cfg = config.get("totp_knock") if isinstance(config, dict) else None
+        if isinstance(totp_cfg, dict) and totp_cfg.get("enabled"):
+            rot = totp_knock.get_rotator()
+            if rot is not None:
+                rot.refresh_now()
+    except Exception as e:
+        print(f'[WARN] TOTP 内核集合刷新失败: {type(e).__name__}: {e}', flush=True)
     return True, "规则已应用"
 
 
@@ -11951,6 +12016,18 @@ RP_OWNED_CONFIG_KEYS = frozenset({
     'reverse_proxy',
 })
 
+# 独立反代配置块由 /api/standalone-proxy/* 独占。
+# /api/config 整份覆盖时必须剔除，否则旧快照会静默清空独立反代规则。
+STANDALONE_PROXY_OWNED_CONFIG_KEYS = frozenset({
+    'standalone_proxy',
+})
+
+# TOTP 动态端口敲门配置块由 /api/totp-knock/* 独占。
+# /api/config 整份覆盖时必须剔除，防旧快照静默清空 TOTP 配置。
+TOTP_KNOCK_OWNED_CONFIG_KEYS = frozenset({
+    'totp_knock',
+})
+
 # /api/config 的 GET 为了让前端显示「实际状态」会多给这几个键，而前端把整个
 # config 对象原样回传 POST。它们是**只读视图**，落盘就是污染配置。
 READONLY_CONFIG_KEYS = frozenset({
@@ -13478,6 +13555,110 @@ def _deploy_gateway_nginx(config=None):
         return _undo(f"部署网关配置异常：{e}")
 
 
+def _deploy_standalone_proxy_nginx(config=None):
+    """生成并启用独立反代 nginx 配置。返回 (ok, message)。
+
+    只写/删 conf.d/10-nftables-web-standalone-rp.conf，绝不修改
+    00-nftables-web-gateway.conf。沿用整目录快照 + nginx -t 校验 +
+    失败自动回滚 + reload 的安全流程。
+    """
+    if config is None:
+        config = load_config()
+    conf_path = os.path.join(NGINX_CONF_DIR,
+                             standalone_proxy.STANDALONE_CONF_NAME)
+
+    content = standalone_proxy.generate_standalone_nginx_conf(
+        config,
+        default_cert_path=NFTABLES_WEB_CERT,
+        default_key_path=NFTABLES_WEB_KEY,
+        safe_ssl_path_fn=_safe_ssl_path,
+        safe_cidr_fn=_safe_cidr,
+        tls_version_map=TLS_VERSION_MAP,
+    )
+
+    # 没有启用规则且文件本来就不存在：不动 nginx，也不触发 reload。
+    if content is None and not os.path.exists(conf_path):
+        return True, "独立反代没有启用规则（nginx 未改动）"
+
+    backup_dir = NGINX_CONF_DIR + '.spdeploybak'
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    have_backup = False
+    if os.path.isdir(NGINX_CONF_DIR):
+        try:
+            shutil.copytree(NGINX_CONF_DIR, backup_dir)
+            have_backup = True
+        except OSError as e:
+            print(f'[ERROR] 独立反代配置快照失败: {e}（已中止部署，磁盘未改动）',
+                  flush=True)
+            return False, f"独立反代配置快照失败：{e}（已中止部署，磁盘未改动）"
+
+    wrote_conf = False
+
+    def _undo(msg):
+        nonlocal wrote_conf
+        if not have_backup:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            if wrote_conf and os.path.exists(conf_path):
+                try:
+                    os.remove(conf_path)
+                except OSError:
+                    pass
+            return False, f"{msg}（无可回滚的历史配置）"
+        try:
+            shutil.rmtree(NGINX_CONF_DIR, ignore_errors=True)
+            shutil.copytree(backup_dir, NGINX_CONF_DIR)
+        except Exception as e:
+            print(f'[ERROR] 独立反代配置回滚失败，快照保留在 {backup_dir}: {e}',
+                  flush=True)
+            return False, (f"{msg}（回滚失败，快照已保留在 {backup_dir}，"
+                           f"请手工恢复: {e}）")
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        _nginx_reload()
+        return False, f"{msg}（已回滚 nginx 配置）"
+
+    try:
+        os.makedirs(NGINX_CONF_DIR, exist_ok=True)
+        if content is not None:
+            ok, msg = _nginx_test_candidate(
+                content, filename=standalone_proxy.STANDALONE_CONF_NAME)
+            if not ok:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                return False, f"独立反代配置校验失败：{msg}（正式配置未改动）"
+            tmp = conf_path + '.tmp'
+            with open(tmp, 'w') as f:
+                f.write(content)
+            os.replace(tmp, conf_path)
+            wrote_conf = True
+        else:
+            if os.path.exists(conf_path):
+                try:
+                    with open(conf_path) as f:
+                        first = f.readline().strip()
+                    if first == standalone_proxy.STANDALONE_CONF_MARKER:
+                        os.remove(conf_path)
+                except OSError as e:
+                    return False, f"删除独立反代配置失败：{e}"
+
+        ok, msg = _nginx_test()
+        if not ok:
+            return _undo(f"nginx -t 失败：{msg}")
+
+        r_ok, r_msg = _nginx_reload()
+        if not r_ok:
+            return False, f"独立反代配置已写入，但 nginx 重载失败：{r_msg}"
+
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        if content is None:
+            return True, "独立反代已无启用规则，配置已移除"
+        sp = config.get('standalone_proxy')
+        rules = sp.get('rules') if isinstance(sp, dict) else []
+        enabled_count = sum(1 for r in (rules or [])
+                            if isinstance(r, dict) and r.get('enabled', True) is True)
+        return True, f"独立反代配置已更新：{enabled_count} 条启用规则"
+    except Exception as e:
+        return _undo(f"部署独立反代配置异常：{e}")
+
+
 def _nginx_test_main_conf(conf_dir, workdir):
     """构造一份用于「候选配置校验」的临时主配置（P1-47）。
 
@@ -13509,7 +13690,7 @@ def _nginx_test_main_conf(conf_dir, workdir):
     )
 
 
-def _nginx_test_candidate(content, timeout=10):
+def _nginx_test_candidate(content, timeout=10, filename=GATEWAY_CONF_NAME):
     """在**不碰正式配置**的前提下校验候选 nginx 配置。返回 (ok, message)。
 
     为什么必须有这一步（P1-47）
@@ -13533,7 +13714,7 @@ def _nginx_test_candidate(content, timeout=10):
     try:
         cand_dir = os.path.join(tmpdir, 'conf.d')
         os.makedirs(cand_dir, exist_ok=True)
-        cand_path = os.path.join(cand_dir, GATEWAY_CONF_NAME)
+        cand_path = os.path.join(cand_dir, filename)
         with open(cand_path, 'w') as f:
             f.write(content)
         main_path = os.path.join(tmpdir, 'nginx.conf')
@@ -14615,6 +14796,247 @@ def rp_delete_rule(rule_id):
                      "nginx_reloaded": False},
         }), 500
     return jsonify({"success": True, "data": {"message": "反代规则已删除", "nginx_reloaded": deploy_ok}})
+
+
+# ======================= 独立反代 API =======================
+
+def _get_standalone_proxy_config():
+    """读取 standalone_proxy 配置段，保证容器结构可用。"""
+    config = load_config()
+    sp = config.get("standalone_proxy")
+    if not isinstance(sp, dict):
+        sp = {}
+        config["standalone_proxy"] = sp
+    if not isinstance(sp.get("rules"), list):
+        sp["rules"] = []
+    return config, sp
+
+
+def _find_standalone_rule(sp, rule_id):
+    for r in sp.get("rules", []):
+        if isinstance(r, dict) and r.get("id") == rule_id:
+            return r
+    return None
+
+
+def _standalone_rule_access_url(rule):
+    scheme = "https" if rule.get("ssl_enabled", True) else "http"
+    domain = str(rule.get("domain", "") or "").strip()
+    host = domain or "<服务器地址>"
+    return f"{scheme}://{host}:{rule.get('listen_port', '')}/"
+
+
+def _standalone_cert_summaries(config):
+    rp = config.get("reverse_proxy")
+    if not isinstance(rp, dict):
+        return []
+    out = []
+    for c in (rp.get("certificates") or []):
+        if not isinstance(c, dict):
+            continue
+        cp = c.get("cert_path", "")
+        expires_at, days = _get_cert_expiry(cp)
+        sans = _get_cert_san(cp)
+        out.append({
+            "id": c.get("id", ""),
+            "domain": c.get("domain", ""),
+            "source": c.get("source", ""),
+            "expires_at": expires_at,
+            "days_remaining": days,
+            "sans": sans,
+            "wildcard": any(s.startswith("*.") for s in sans)
+                        or bool(c.get("wildcard")),
+        })
+    return out
+
+
+@app.route('/api/standalone-proxy/rules', methods=['GET'])
+def sp_get_rules():
+    config, sp = _get_standalone_proxy_config()
+    rules_out = []
+    for r in sp.get("rules", []):
+        if not isinstance(r, dict):
+            continue
+        item = dict(r)
+        item["access_url"] = _standalone_rule_access_url(item)
+        rules_out.append(item)
+    return jsonify({"success": True, "data": {
+        "rules": rules_out,
+        "total": len(rules_out),
+        "gateway_port": _safe_port(config.get("gateway_port"), 8443),
+        "certificates": _standalone_cert_summaries(config),
+    }})
+
+
+@app.route('/api/standalone-proxy/rules', methods=['POST'])
+def sp_create_rule():
+    config, sp = _get_standalone_proxy_config()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "message": "请求体不能为空"}), 400
+    existing_ids = [r.get("id") for r in sp["rules"] if isinstance(r, dict)]
+    new_id = standalone_proxy.new_rule_id(existing_ids)
+    try:
+        clean = standalone_proxy.normalize_rule(data, rule_id=new_id)
+        now_iso = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S+08:00")
+        rule = {"id": new_id, **clean,
+                "created_at": now_iso, "updated_at": now_iso}
+        sp["rules"].append(rule)
+        standalone_proxy.validate_standalone_proxy(config,
+                                                   https_port=HTTPS_PORT)
+    except standalone_proxy.StandaloneProxyError as e:
+        if sp["rules"] and sp["rules"][-1].get("id") == new_id:
+            sp["rules"].pop()
+        return jsonify({"success": False,
+                        "message": f"规则校验失败: {e}"}), 400
+
+    deploy_ok, deploy_msg = _deploy_standalone_proxy_nginx(config)
+    if not deploy_ok:
+        sp["rules"].pop()
+        return jsonify({
+            "success": False,
+            "message": f"独立反代配置未生效，规则已丢弃: {deploy_msg}",
+        }), 500
+
+    save_config(config)
+    fw_ok, fw_msg = _apply_ruleset(config)
+    if not fw_ok:
+        return jsonify({"success": False, "message": fw_msg}), 500
+    return jsonify({"success": True, "data": {
+        "rule_id": new_id, "message": "独立反代规则已创建",
+        "nginx_reloaded": True,
+    }})
+
+
+@app.route('/api/standalone-proxy/rules/<rule_id>', methods=['PUT'])
+def sp_update_rule(rule_id):
+    config, sp = _get_standalone_proxy_config()
+    rule = _find_standalone_rule(sp, rule_id)
+    if not rule:
+        return jsonify({"success": False, "message": "规则不存在"}), 404
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "message": "请求体不能为空"}), 400
+    original = dict(rule)
+    try:
+        clean = standalone_proxy.normalize_rule(data, rule_id=rule_id,
+                                                existing=rule)
+        now_iso = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S+08:00")
+        rule.clear()
+        rule.update({"id": rule_id, **clean,
+                     "created_at": original.get("created_at", now_iso),
+                     "updated_at": now_iso})
+        standalone_proxy.validate_standalone_proxy(config,
+                                                   https_port=HTTPS_PORT)
+    except standalone_proxy.StandaloneProxyError as e:
+        rule.clear()
+        rule.update(original)
+        return jsonify({"success": False,
+                        "message": f"规则校验失败: {e}"}), 400
+
+    deploy_ok, deploy_msg = _deploy_standalone_proxy_nginx(config)
+    if not deploy_ok:
+        rule.clear()
+        rule.update(original)
+        return jsonify({
+            "success": False,
+            "message": f"独立反代配置未生效，修改已丢弃: {deploy_msg}",
+        }), 500
+
+    save_config(config)
+    fw_ok, fw_msg = _apply_ruleset(config)
+    if not fw_ok:
+        return jsonify({"success": False, "message": fw_msg}), 500
+    return jsonify({"success": True, "data": {
+        "rule_id": rule_id, "message": "独立反代规则已更新",
+        "nginx_reloaded": True,
+    }})
+
+
+@app.route('/api/standalone-proxy/rules/<rule_id>', methods=['DELETE'])
+def sp_delete_rule(rule_id):
+    config, sp = _get_standalone_proxy_config()
+    rule = _find_standalone_rule(sp, rule_id)
+    if not rule:
+        return jsonify({"success": False, "message": "规则不存在"}), 404
+    original_rules = list(sp["rules"])
+    sp["rules"] = [r for r in sp["rules"]
+                   if not (isinstance(r, dict) and r.get("id") == rule_id)]
+
+    deploy_ok, deploy_msg = _deploy_standalone_proxy_nginx(config)
+    if not deploy_ok:
+        sp["rules"] = original_rules
+        return jsonify({
+            "success": False,
+            "code": "NGINX_DEPLOY_FAILED",
+            "message": f"独立反代配置未生效，删除已丢弃: {deploy_msg}",
+        }), 500
+
+    save_config(config)
+    fw_ok, fw_msg = _apply_ruleset(config)
+    if not fw_ok:
+        return jsonify({"success": False, "message": fw_msg}), 500
+    return jsonify({"success": True, "data": {
+        "message": "独立反代规则已删除", "nginx_reloaded": True,
+    }})
+
+
+@app.route('/api/standalone-proxy/rules/<rule_id>/toggle', methods=['POST'])
+def sp_toggle_rule(rule_id):
+    config, sp = _get_standalone_proxy_config()
+    rule = _find_standalone_rule(sp, rule_id)
+    if not rule:
+        return jsonify({"success": False, "message": "规则不存在"}), 404
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "message": "请求体格式非法"}), 400
+    if "enabled" in data:
+        if not isinstance(data["enabled"], bool):
+            return jsonify({"success": False,
+                            "message": "enabled 必须是布尔 true/false"}), 400
+        new_enabled = data["enabled"]
+    else:
+        new_enabled = not bool(rule.get("enabled", True))
+
+    original = dict(rule)
+    candidate = dict(rule)
+    candidate["enabled"] = new_enabled
+    try:
+        clean = standalone_proxy.normalize_rule(candidate, rule_id=rule_id,
+                                                existing=rule)
+        now_iso = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S+08:00")
+        rule.clear()
+        rule.update({"id": rule_id, **clean,
+                     "created_at": original.get("created_at", now_iso),
+                     "updated_at": now_iso})
+        standalone_proxy.validate_standalone_proxy(config,
+                                                   https_port=HTTPS_PORT)
+    except standalone_proxy.StandaloneProxyError as e:
+        rule.clear()
+        rule.update(original)
+        return jsonify({"success": False,
+                        "message": f"规则校验失败: {e}"}), 400
+
+    deploy_ok, deploy_msg = _deploy_standalone_proxy_nginx(config)
+    if not deploy_ok:
+        rule.clear()
+        rule.update(original)
+        return jsonify({
+            "success": False,
+            "message": f"独立反代配置未生效，启停已丢弃: {deploy_msg}",
+        }), 500
+
+    save_config(config)
+    fw_ok, fw_msg = _apply_ruleset(config)
+    if not fw_ok:
+        return jsonify({"success": False, "message": fw_msg}), 500
+    return jsonify({"success": True, "data": {
+        "rule_id": rule_id, "enabled": new_enabled,
+        "message": "独立反代规则已启用" if new_enabled else "独立反代规则已停用",
+        "nginx_reloaded": True,
+    }})
 
 
 @app.route('/api/reverse-proxy/rules/<rule_id>/test', methods=['POST'])
@@ -16937,6 +17359,32 @@ def _spa_nft_writer(args):
     return proc.returncode == 0, (proc.stderr or '').strip()
 
 
+def _suggested_spa_server(cfg):
+    """推荐 SPA/TOTP 客户端填写的服务器地址（域名优先，其次 WG Endpoint 主机）。"""
+    if not isinstance(cfg, dict):
+        return ''
+    gw = str(cfg.get('gateway_domain') or '').strip()
+    if gw:
+        try:
+            return spa_fwknop.validate_spa_server(gw)
+        except spa_fwknop.SpaError:
+            pass
+    ep = _wg_suggested_endpoint(cfg)
+    if not ep:
+        return ''
+    host = ep
+    if ep.startswith('['):
+        end = ep.find(']')
+        if end > 0:
+            host = ep[1:end]
+    elif ep.count(':') == 1:
+        host = ep.rsplit(':', 1)[0]
+    try:
+        return spa_fwknop.validate_spa_server(host)
+    except spa_fwknop.SpaError:
+        return ''
+
+
 @app.route('/api/spa/config', methods=['GET'])
 def api_spa_get():
     """读取 SPA 配置（脱敏）。绝不回显已有密钥明文。"""
@@ -16946,6 +17394,7 @@ def api_spa_get():
     try:
         cfg = load_config()
         data = spa_fwknop.get_spa_view(cfg)
+        data['suggested_server'] = _suggested_spa_server(cfg)
     except Exception as e:
         print(f'[ERROR] 读取 SPA 配置失败: {type(e).__name__}: {e}', flush=True)
         return jsonify({'success': False, 'code': 'SPA_READ_FAILED',
@@ -17074,13 +17523,307 @@ def api_spa_generate_keys():
     if watcher is not None:
         watcher.reload()
     conf = spa_fwknop.merge_spa_config(load_config())
-    return jsonify({'success': True, 'data': {
+    fwknoprc = spa_fwknop.build_fwknoprc(conf, keys)
+    resp = jsonify({'success': True, 'data': {
         'key_b64': keys['key_b64'],
         'hmac_key_b64': keys['hmac_key_b64'],
-        'fwknoprc': spa_fwknop.build_fwknoprc(conf, keys),
+        'fwknoprc': fwknoprc,
         'client_command': spa_fwknop.build_client_command(conf),
+        'qr_data_uri': qr_svg.make_qr_data_uri(fwknoprc),
         'message': '密钥已生成并保存到 0600 文件。请立即复制保存 —— 刷新页面后不再显示明文。',
     }})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/api/spa/export-fwknoprc', methods=['POST'])
+def api_spa_export_fwknoprc():
+    """导出可直接落盘的官方 .fwknoprc（含密钥明文，必须登录 + no-store）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({'success': False, 'code': 'BAD_REQUEST',
+                        'message': '请求体必须是 JSON 对象'}), 400
+    fmt = body.get('format')
+    if fmt is None:
+        fmt = 'json'
+    if not isinstance(fmt, str) or fmt not in ('json', 'file'):
+        return jsonify({'success': False, 'code': 'BAD_REQUEST',
+                        'message': 'format 只支持 json 或 file'}), 400
+    try:
+        cfg = load_config()
+        conf = spa_fwknop.merge_spa_config(cfg)
+        if 'server' in body:
+            conf['server'] = spa_fwknop.validate_spa_server(body.get('server'))
+        if 'stanza' in body:
+            conf['stanza'] = spa_fwknop.validate_spa_stanza(body.get('stanza'))
+        keys = spa_fwknop.load_spa_keys(spa_fwknop.SPA_SECRET_PATH)
+        if not keys.get('key_b64') or not keys.get('hmac_key_b64'):
+            return jsonify({'success': False, 'code': 'SPA_KEYS_NOT_SET',
+                            'message': '尚未生成 SPA 密钥，请先点「生成新密钥」'}), 400
+        fwknoprc = spa_fwknop.build_fwknoprc(conf, keys)
+        client_command = spa_fwknop.build_client_command(conf)
+    except spa_fwknop.SpaError as e:
+        return jsonify({'success': False, 'code': 'SPA_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 导出 SPA .fwknoprc 失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'SPA_EXPORT_FAILED',
+                        'message': '导出 .fwknoprc 失败，详情请查看面板日志'}), 500
+    if fmt == 'file':
+        resp = app.response_class(fwknoprc, status=200,
+                                  mimetype='text/plain')
+        resp.headers['Content-Type'] = 'text/plain; charset=utf-8'
+        resp.headers['Content-Disposition'] = 'attachment; filename="fwknoprc"'
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+    resp = jsonify({'success': True, 'data': {
+        'fwknoprc': fwknoprc,
+        'filename': 'fwknoprc',
+        'stanza': conf.get('stanza', spa_fwknop.DEFAULT_SPA_STANZA),
+        'server': conf.get('server', ''),
+        'client_command': client_command,
+        'qr_data_uri': qr_svg.make_qr_data_uri(fwknoprc),
+        'chmod_hint': 'chmod 600 ~/.fwknoprc',
+    }})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+# ── TOTP 动态端口敲门接口（实现在 backend/totp_knock.py）──────────────
+
+
+def _totp_nft_batch_writer(script):
+    """单事务刷新 TOTP 5 个内核 set，持 _FW_APPLY_LOCK 防与整表重建交叉。"""
+    try:
+        with _FW_APPLY_LOCK:
+            proc = subprocess.run(['nft', '-f', '-'], input=script,
+                                  capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    if proc.returncode != 0:
+        return False, (proc.stderr or '').strip()[:200]
+    return True, ''
+
+
+def _totp_view_data(cfg):
+    data = totp_knock.get_view(cfg)
+    data['suggested_server'] = _suggested_spa_server(cfg)
+    return data
+
+
+@app.route('/api/totp-knock/config', methods=['GET'])
+def api_totp_knock_get_config():
+    """读取 TOTP 动态敲门配置（脱敏）与当前窗口 4 端口预览。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    try:
+        cfg = load_config()
+        data = _totp_view_data(cfg)
+    except Exception as e:
+        print(f'[ERROR] 读取 TOTP 配置失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'TOTP_READ_FAILED',
+                        'message': '读取 TOTP 配置失败，详情请查看面板日志'}), 500
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/totp-knock/config', methods=['POST'])
+def api_totp_knock_save_config():
+    """保存 TOTP 配置，并按开关同步启动/停止后台轮换线程。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'success': False, 'code': 'BAD_REQUEST',
+                        'message': '请求体必须是 JSON 对象'}), 400
+    try:
+        cfg = load_config()
+        clean = totp_knock.validate_totp_knock_config(body, cfg)
+    except totp_knock.TotpKnockError as e:
+        return jsonify({'success': False, 'code': 'TOTP_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 校验 TOTP 配置失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'TOTP_SAVE_FAILED',
+                        'message': '保存 TOTP 配置失败，详情请查看面板日志'}), 500
+
+    def _mutate(cur):
+        cur['totp_knock'] = clean
+        return cur
+
+    try:
+        update_config(_mutate)
+    except Exception as e:
+        print(f'[ERROR] 写 TOTP 配置落盘失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'TOTP_SAVE_FAILED',
+                        'message': '保存 TOTP 配置失败，详情请查看面板日志'}), 500
+    try:
+        if clean.get('enabled'):
+            rot = totp_knock.start_rotator(load_config, _totp_nft_batch_writer)
+            rot.reload()
+        else:
+            totp_knock.stop_rotator()
+    except Exception as e:
+        print(f'[WARN] 同步 TOTP 轮换线程失败: {type(e).__name__}: {e}', flush=True)
+    try:
+        cfg = load_config()
+        data = _totp_view_data(cfg)
+    except Exception:
+        data = _totp_view_data({})
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/totp-knock/generate-secret', methods=['POST'])
+def api_totp_knock_generate_secret():
+    """生成新 0600 Base32 密钥并返回一次性脚本与二维码。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    try:
+        secret = totp_knock.generate_secret()
+        totp_knock.save_secret(secret)
+    except totp_knock.TotpKnockError as e:
+        return jsonify({'success': False, 'code': 'TOTP_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 生成 TOTP 密钥失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'TOTP_KEYGEN_FAILED',
+                        'message': '生成 TOTP 密钥失败，详情请查看面板日志'}), 500
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    try:
+        conf = totp_knock.merge_totp_knock_config(cfg)
+        proto = str((cfg or {}).get('knock_protocol', 'udp') or 'udp').strip().lower()
+        if conf.get('mode') == 'draytek_totp':
+            proto = 'tcp'
+        script = totp_knock.build_client_script_python(
+            conf, secret, knock_protocol=proto)
+        uri = totp_knock.build_client_uri(conf, secret, knock_protocol=proto)
+        otpauth_uri = totp_knock.build_otpauth_uri(secret)
+        totp_code_6 = totp_knock.rfc6238_totp_code(
+            secret, int(time.time() // 30))
+    except Exception as e:
+        print(f'[ERROR] 生成 TOTP 客户端导出失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'TOTP_KEYGEN_FAILED',
+                        'message': '生成 TOTP 客户端导出失败，详情请查看面板日志'}), 500
+    rot = totp_knock.get_rotator()
+    if rot is not None:
+        try:
+            rot.refresh_now()
+        except Exception as e:
+            print(f'[WARN] TOTP 刷新内核集合失败: {type(e).__name__}: {e}', flush=True)
+    try:
+        view = _totp_view_data(cfg)
+    except Exception as e:
+        print(f'[WARN] 读取新密钥 TOTP 预览失败: {type(e).__name__}: {e}', flush=True)
+        view = {}
+    if not isinstance(view, dict):
+        view = {}
+    preview = view.get('preview')
+    if isinstance(preview, dict) and preview.get('totp_code_6'):
+        totp_code_6 = preview['totp_code_6']
+    resp = jsonify({'success': True, 'data': {
+        'secret': secret,
+        'client_script': script,
+        'client_uri': uri,
+        'filename': 'totp_knock_client.py',
+        'qr_data_uri': qr_svg.make_qr_data_uri(uri),
+        'otpauth_uri': otpauth_uri,
+        'otpauth_qr_data_uri': qr_svg.make_qr_data_uri(otpauth_uri),
+        'totp_code_6': totp_code_6,
+        'preview': preview,
+        'runtime': view.get('runtime'),
+        'mode': conf.get('mode', 'ghost_4port'),
+        'message': '密钥已生成并保存到 0600 文件。请立即导出或复制客户端脚本 —— 刷新页面后不再显示明文。',
+    }})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/api/totp-knock/export-client', methods=['POST'])
+def api_totp_knock_export_client():
+    """随时导出带密钥的纯 Python 客户端脚本与离线二维码（no-store）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({'success': False, 'code': 'BAD_REQUEST',
+                        'message': '请求体必须是 JSON 对象'}), 400
+    fmt = body.get('format')
+    if fmt is None:
+        fmt = 'json'
+    if not isinstance(fmt, str) or fmt not in ('json', 'file'):
+        return jsonify({'success': False, 'code': 'BAD_REQUEST',
+                        'message': 'format 只支持 json 或 file'}), 400
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    try:
+        conf = totp_knock.merge_totp_knock_config(cfg)
+        if 'server' in body:
+            conf['server'] = totp_knock.validate_server(body.get('server'))
+        secret = totp_knock.load_secret()
+    except totp_knock.TotpKnockError as e:
+        return jsonify({'success': False, 'code': 'TOTP_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 读取 TOTP 密钥失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'TOTP_EXPORT_FAILED',
+                        'message': '导出 TOTP 客户端失败，详情请查看面板日志'}), 500
+    if not secret:
+        return jsonify({'success': False, 'code': 'TOTP_KEYS_NOT_SET',
+                        'message': '尚未生成 TOTP 密钥，请先点「生成新密钥」'}), 400
+    proto = str((cfg or {}).get('knock_protocol', 'udp') or 'udp').strip().lower()
+    if conf.get('mode') == 'draytek_totp':
+        proto = 'tcp'
+    try:
+        script = totp_knock.build_client_script_python(
+            conf, secret, knock_protocol=proto)
+        uri = totp_knock.build_client_uri(conf, secret, knock_protocol=proto)
+        otpauth_uri = totp_knock.build_otpauth_uri(secret)
+        totp_code_6 = totp_knock.rfc6238_totp_code(
+            secret, int(time.time() // 30))
+    except totp_knock.TotpKnockError as e:
+        return jsonify({'success': False, 'code': 'TOTP_INVALID',
+                        'message': str(e)}), 400
+    except Exception as e:
+        print(f'[ERROR] 导出 TOTP 客户端失败: {type(e).__name__}: {e}', flush=True)
+        return jsonify({'success': False, 'code': 'TOTP_EXPORT_FAILED',
+                        'message': '导出 TOTP 客户端失败，详情请查看面板日志'}), 500
+    if fmt == 'file':
+        resp = app.response_class(script, status=200,
+                                  mimetype='text/plain')
+        resp.headers['Content-Type'] = 'text/plain; charset=utf-8'
+        resp.headers['Content-Disposition'] = 'attachment; filename="totp_knock_client.py"'
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+    resp = jsonify({'success': True, 'data': {
+        'client_script': script,
+        'filename': 'totp_knock_client.py',
+        'server': conf.get('server', ''),
+        'knock_protocol': 'tcp' if proto == 'tcp' else 'udp',
+        'mode': conf.get('mode', 'ghost_4port'),
+        'secret': secret,
+        'client_uri': uri,
+        'qr_data_uri': qr_svg.make_qr_data_uri(uri),
+        'otpauth_uri': otpauth_uri,
+        'otpauth_qr_data_uri': qr_svg.make_qr_data_uri(otpauth_uri),
+        'totp_code_6': totp_code_6,
+    }})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 
 # ── WireGuard VPN 接口（实现在 backend/wg_vpn.py）──────────────────────
@@ -17868,6 +18611,13 @@ def _start_servers():
             spa_fwknop.start_watcher(load_config, nft_writer=_spa_nft_writer)
     except Exception as e:
         print(f'[WARN] 启动 SPA 监听线程失败（不影响面板）: {type(e).__name__}: {e}', flush=True)
+
+    # TOTP 动态端口敲门轮换线程：仅在 totp_knock.enabled=true 时启动。
+    try:
+        if totp_knock.merge_totp_knock_config(load_config()).get('enabled'):
+            totp_knock.start_rotator(load_config, _totp_nft_batch_writer)
+    except Exception as e:
+        print(f'[WARN] 启动 TOTP 动态敲门轮换线程失败（不影响面板）: {type(e).__name__}: {e}', flush=True)
 
     # 开机/重启后幂等恢复已启用的 WireGuard 接口；失败只告警，不影响面板启动。
     try:

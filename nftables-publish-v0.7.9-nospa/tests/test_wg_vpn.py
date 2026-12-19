@@ -1240,6 +1240,18 @@ for _plat in ("openwrt", "linux_server"):
                             if 'comment "wg-vpn-fwd-in"' in _lines[i]), None)
             _fwd_out = next((i for i in range(_span_fwd[0], _span_fwd[1])
                              if 'comment "wg-vpn-fwd-out"' in _lines[i]), None)
+            _fwd_bl4 = next((i for i in range(_span_fwd[0], _span_fwd[1])
+                             if "[BLACKLIST4-FWD]" in _lines[i] and
+                             not _lines[i].lstrip().startswith("#")), None)
+            _fwd_bl6 = next((i for i in range(_span_fwd[0], _span_fwd[1])
+                             if "[BLACKLIST6-FWD]" in _lines[i] and
+                             not _lines[i].lstrip().startswith("#")), None)
+            _fwd_est = next((i for i in range(_span_fwd[0], _span_fwd[1])
+                             if _lines[i].strip() ==
+                             "ct state { established, related } accept"), None)
+            _fwd_inv = next((i for i in range(_span_fwd[0], _span_fwd[1])
+                             if _lines[i].strip() == "ct state invalid drop"),
+                            None)
             _span_post = _chain_block(_lines, "postrouting")
             _nat = next((i for i in range(_span_post[0], _span_post[1])
                          if 'ip saddr 10.66.0.0/24 oifname $WAN_IF '
@@ -1265,6 +1277,13 @@ for _plat in ("openwrt", "linux_server"):
                   and 'iifname "wg0" accept comment "wg-vpn-fwd-in"' in _out
                   and 'oifname "wg0" ct state established,related accept '
                       'comment "wg-vpn-fwd-out"' in _out)
+            check("OpenWrt %s：forward 的 wg-vpn-fwd 严格排在 "
+                  "@blacklist4/6 与 ct state invalid drop 之后" % _mode,
+                  _fwd_bl4 is not None and _fwd_bl6 is not None
+                  and _fwd_est is not None and _fwd_inv is not None
+                  and _fwd_in is not None and _fwd_out is not None
+                  and _fwd_bl4 < _fwd_bl6 < _fwd_est < _fwd_inv
+                  < _fwd_in < _fwd_out)
         else:
             _span = _chain_block(_lines, "input")
             _j4 = next((i for i in range(_span[0], _span[1])

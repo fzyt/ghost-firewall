@@ -1020,7 +1020,7 @@ phase_verify() {
 
     # WireGuard / 离线二维码 / SPA / 平台判定 / WAN 探测模块同样必须逐个比 md5 到位。
     local _extra_mod _extra_real _extra_md5_local _extra_md5_real
-    for _extra_mod in wg_vpn.py qr_svg.py spa_fwknop.py platform_mode.py wan_detect.py; do
+    for _extra_mod in wg_vpn.py qr_svg.py spa_fwknop.py platform_mode.py wan_detect.py standalone_proxy.py; do
         _extra_real="$APP_DIR/backend/$_extra_mod"
         _extra_md5_local="$(md5sum "$SRC/backend/$_extra_mod" 2>/dev/null | cut -d' ' -f1 || true)"
         _extra_md5_real="$(rssh "md5sum '$_extra_real' 2>/dev/null | cut -d' ' -f1" || true)"
@@ -1033,6 +1033,19 @@ phase_verify() {
             CHECK_FAILURES+=("$_extra_mod 没到位（本地或设备上缺这个文件）")
         fi
     done
+
+    local _totp_mod_real _totp_mod_md5_local _totp_mod_md5_real
+    _totp_mod_real="$APP_DIR/backend/totp_knock.py"
+    _totp_mod_md5_local="$(md5sum "$SRC/backend/totp_knock.py" 2>/dev/null | cut -d' ' -f1 || true)"
+    _totp_mod_md5_real="$(rssh "md5sum '$_totp_mod_real' 2>/dev/null | cut -d' ' -f1" || true)"
+    if [ -n "$_totp_mod_md5_local" ] && [ -n "$_totp_mod_md5_real" ]; then
+        check_eq "设备上的 totp_knock.py 与本地一致" \
+                 "$_totp_mod_md5_local" "$_totp_mod_md5_real"
+    else
+        err "取不到 totp_knock.py 的 md5（本地或设备上缺这个文件）"
+        FAILED_CHECKS=$((FAILED_CHECKS + 1))
+        CHECK_FAILURES+=("totp_knock.py 没到位（本地或设备上缺这个文件）")
+    fi
 
     # 全新安装的初始状态：还没设密码（第一次打开面板时设置）
     if [ "$MODE" = "fresh" ]; then

@@ -276,11 +276,42 @@ MUTATIONS = [
     # M7: 客户端命令退回错误参数（-a / -m 1 / -u ghost / -f）
     ('M7  客户端命令退回错误的 fwknop 参数',
      SPA,
-     [("""    return ('fwknop -n default --rc-file ~/.fwknoprc\\n'
-            'fwknop -A %s %s -D <服务器地址> -p %d --rc-file ~/.fwknoprc'
-            % (DEFAULT_ACCESS_SERVICE, mode_args, port))""",
-       """    return ('fwknop -a <服务器地址> -A %s -m 1 -u ghost -p %d '
-            '-f ~/.fwknoprc' % (DEFAULT_ACCESS_SERVICE, port))""")]),
+     [("""    return ('fwknop -n %s --rc-file ~/.fwknoprc\\n'
+            'fwknop -A %s %s -D %s -p %d --rc-file ~/.fwknoprc'
+            % (stanza, DEFAULT_ACCESS_SERVICE, mode_args,
+               server or '<服务器地址>', port))""",
+       """    return ('fwknop -n default --rc-file ~/.fwknoprc\\n'
+            'fwknop -A %s -m 1 -u ghost -p %d -f ~/.fwknoprc'
+            % (DEFAULT_ACCESS_SERVICE, port))""")]),
+
+    # M7: fwknoprc 丢掉官方顶部空 [default] 全局节
+    ('M7  fwknoprc 丢掉顶部空 [default] 全局节',
+     SPA,
+     [("""    lines = [
+        '[default]',
+        '',
+        '[%s]' % stanza,""",
+       """    lines = [
+        '[%s]' % stanza,""")]),
+
+    # M7: fwknoprc 丢掉 SPA_SERVER_PROTO udp
+    ('M7  fwknoprc 丢掉 SPA_SERVER_PROTO udp',
+     SPA,
+     [("        'SPA_SERVER_PROTO udp',\n", "")]),
+
+    # M7: validate_spa_stanza 不再把 default 规范化
+    ('M7  validate_spa_stanza 不再把 default 规范化',
+     SPA,
+     [("""    if not s or s.lower() == 'default':
+        return DEFAULT_SPA_STANZA""",
+       """    if not s:
+        return DEFAULT_SPA_STANZA""")]),
+
+    # M7: DEFAULT_SPA_STANZA 回落成 default
+    ('M7  DEFAULT_SPA_STANZA 回落成 default',
+     SPA,
+     [("DEFAULT_SPA_STANZA = 'ghost-firewall'",
+       "DEFAULT_SPA_STANZA = 'default'")]),
 
     # M8: strict_match 去掉包内 IP 与真实源 IP 相等校验（MITM 抢跑生效）
     ('M8  strict_match 去掉包内 IP 与真实源 IP 相等校验',

@@ -908,61 +908,352 @@
            x-transition:enter="nfx-enter"
            x-transition:enter-start="nfx-enter-start"
            x-transition:enter-end="nfx-enter-end">
-        <h1 class="text-2xl font-bold mb-6">端口敲门</h1>
-        <div class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-4">
-          <p class="text-sm text-gray-500">按顺序访问4个端口完成敲门认证。建议使用高端口避免被扫描。</p>
-          <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <div>
-              <label class="block text-sm font-medium mb-1">敲门端口 1</label>
-              <input type="number" x-model.number="config.knock1_port" min="1" max="65535"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-            </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">敲门端口 2</label>
-              <input type="number" x-model.number="config.knock2_port" min="1" max="65535"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-            </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">敲门端口 3</label>
-              <input type="number" x-model.number="config.knock3_port" min="1" max="65535"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-            </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">敲门端口 4</label>
-              <input type="number" x-model.number="config.knock4_port" min="1" max="65535"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-            </div>
-          </div>
-          <div class="max-w-md">
-            <label class="block text-sm font-medium mb-1">敲门协议</label>
-            <select x-model="config.knock_protocol"
-              class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
-              <option value="udp">UDP（默认）</option>
-              <option value="tcp">TCP（仅匹配 SYN 包，不回响应）</option>
-            </select>
-            <p class="text-xs text-gray-500 mt-1"
-              x-text="config.knock_protocol === 'tcp'
-                ? 'TCP 模式：只匹配纯 SYN 包，链尾仍 drop（不回 SYN-ACK 也不回 RST），对外保持隐身。客户端示例：nc -z -w 1 路由器IP 端口'
-                : 'UDP 模式：按顺序向 4 个端口各发一个 UDP 包。客户端示例：nc -u -w 1 路由器IP 端口'"></p>
-          </div>
-          <div class="flex items-center gap-3 pt-2">
-            <label class="text-sm font-medium whitespace-nowrap">白名单超时时间:</label>
-            <input type="number" x-model.number="whitelistTimeoutValue" min="1"
-              class="w-24 border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-            <select x-model="whitelistTimeoutUnit"
-              class="border rounded px-2 py-2 text-sm bg-white focus:outline-none focus:border-black">
-              <option value="s">秒(s)</option>
-              <option value="m">分(m)</option>
-              <option value="h">小时(h)</option>
-            </select>
+        <h1 class="text-2xl font-bold mb-4">端口敲门</h1>
 
+        <!-- 顶部紧凑状态总览条 -->
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3 mb-5">
+          <div class="bg-gray-50 border rounded-lg p-3">
+            <div class="text-xs text-gray-500">端口敲门当前生效模式</div>
+            <div class="text-sm font-medium mt-1" x-text="knockModeSummary()"></div>
+          </div>
+          <div class="bg-gray-50 border rounded-lg p-3">
+            <div class="text-xs text-gray-500">SPA 单包授权</div>
+            <div class="text-sm font-medium mt-1" x-text="spaSummary()"></div>
+            <div class="text-xs text-gray-400 mt-0.5">可与端口敲门并行使用</div>
+          </div>
+          <div class="bg-gray-50 border rounded-lg p-3">
+            <div class="text-xs text-gray-500">敲门成功通知</div>
+            <div class="text-sm font-medium mt-1" x-text="knockNotifySummary()"></div>
           </div>
         </div>
-        <button @click="saveConfig()" :disabled="saving"
-          class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
-          <span x-text="saving ? '保存中...' : '保存配置'"></span>
-        </button>
 
+        <!-- 3 个独立子标签 -->
+        <div class="flex gap-1 border-b mb-5">
+          <button type="button" @click="knockTab = 'knock'"
+            :class="knockTab === 'knock' ? 'border-b-2 border-black font-medium text-black' : 'text-gray-500'"
+            class="px-3 py-2 text-sm">端口敲门</button>
+          <button type="button" @click="knockTab = 'spa'"
+            :class="knockTab === 'spa' ? 'border-b-2 border-black font-medium text-black' : 'text-gray-500'"
+            class="px-3 py-2 text-sm">SPA 单包授权（fwknop）</button>
+          <button type="button" @click="knockTab = 'notify'"
+            :class="knockTab === 'notify' ? 'border-b-2 border-black font-medium text-black' : 'text-gray-500'"
+            class="px-3 py-2 text-sm">敲门成功通知</button>
+        </div>
+
+        <!-- 子标签 1：端口敲门 -->
+        <div x-show="knockTab === 'knock'" class="space-y-5">
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <button type="button" @click="selectKnockMode('static')"
+              :class="knockMode === 'static' ? 'border-black bg-white' : 'border-gray-200 bg-gray-50'"
+              class="text-left border rounded-lg p-4 transition-colors">
+              <div class="text-sm font-semibold">固定 4 端口</div>
+              <p class="text-xs text-gray-500 mt-1">按顺序访问 4 个固定端口，支持 UDP / TCP</p>
+            </button>
+            <button type="button" @click="selectKnockMode('ghost_4port')"
+              :class="knockMode === 'ghost_4port' ? 'border-black bg-white' : 'border-gray-200 bg-gray-50'"
+              class="text-left border rounded-lg p-4 transition-colors">
+              <div class="text-sm font-semibold">TOTP 全动态 4 端口</div>
+              <p class="text-xs text-gray-500 mt-1">按密钥与时间窗自动轮换 4 个端口（ghost 4 端口）</p>
+            </button>
+            <button type="button" @click="selectKnockMode('draytek_totp')"
+              :class="knockMode === 'draytek_totp' ? 'border-black bg-white' : 'border-gray-200 bg-gray-50'"
+              class="text-left border rounded-lg p-4 transition-colors">
+              <div class="text-sm font-semibold">iOS PortKnock（DrayTek TOTP）</div>
+              <p class="text-xs text-gray-500 mt-1">2 个前置固定 TCP 端口 + 2 个 RFC 6238 动态 TCP 端口</p>
+            </button>
+          </div>
+
+          <!-- 固定 4 端口 -->
+          <div x-show="knockMode === 'static'" class="bg-gray-50 border rounded-lg p-5 space-y-4">
+            <p class="text-sm text-gray-500">按顺序访问 4 个端口完成敲门认证。建议使用高端口避免被扫描。</p>
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+              <div>
+                <label class="block text-sm font-medium mb-1">敲门端口 1</label>
+                <input type="number" x-model.number="config.knock1_port" min="1" max="65535"
+                  @input="markKnockDirty()"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">敲门端口 2</label>
+                <input type="number" x-model.number="config.knock2_port" min="1" max="65535"
+                  @input="markKnockDirty()"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">敲门端口 3</label>
+                <input type="number" x-model.number="config.knock3_port" min="1" max="65535"
+                  @input="markKnockDirty()"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">敲门端口 4</label>
+                <input type="number" x-model.number="config.knock4_port" min="1" max="65535"
+                  @input="markKnockDirty()"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              </div>
+            </div>
+            <div class="max-w-md">
+              <label class="block text-sm font-medium mb-1">敲门协议</label>
+              <select x-model="config.knock_protocol" @change="markKnockDirty()"
+                class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
+                <option value="udp">UDP（默认）</option>
+                <option value="tcp">TCP（仅匹配 SYN 包，不回响应）</option>
+              </select>
+              <p class="text-xs text-gray-500 mt-1"
+                x-text="config.knock_protocol === 'tcp'
+                  ? 'TCP 模式：只匹配纯 SYN 包，链尾仍 drop（不回 SYN-ACK 也不回 RST），对外保持隐身。客户端示例：nc -z -w 1 路由器IP 端口'
+                  : 'UDP 模式：按顺序向 4 个端口各发一个 UDP 包。客户端示例：nc -u -w 1 路由器IP 端口'"></p>
+            </div>
+            <div class="flex items-center gap-3 pt-2">
+              <label class="text-sm font-medium whitespace-nowrap">白名单超时时间:</label>
+              <input type="number" x-model.number="whitelistTimeoutValue" min="1" @input="markKnockDirty()"
+                class="w-24 border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              <select x-model="whitelistTimeoutUnit" @change="markKnockDirty()"
+                class="border rounded px-2 py-2 text-sm bg-white focus:outline-none focus:border-black">
+                <option value="s">秒(s)</option>
+                <option value="m">分(m)</option>
+                <option value="h">小时(h)</option>
+              </select>
+            </div>
+            <div class="flex items-center gap-3 flex-wrap pt-1">
+              <button @click="saveConfig()" :disabled="saving"
+                class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+                <span x-text="saving ? '保存中...' : '保存配置'"></span>
+              </button>
+              <span x-show="knockDirty" class="text-xs text-amber-600">有未保存改动</span>
+              <span x-show="knockMessage" class="text-xs text-green-700" x-text="knockMessage"></span>
+            </div>
+            <p class="text-xs text-gray-500">保存固定 4 端口配置时会自动关闭 TOTP 动态敲门；保存后请到「防火墙规则」页点击「应用规则」使其生效。</p>
+          </div>
+
+          <!-- 动态模式：TOTP 全动态 / iOS PortKnock（DrayTek TOTP） -->
+          <div x-show="knockMode !== 'static'" class="bg-gray-50 border rounded-lg p-5 space-y-4">
+            <div>
+              <h2 class="text-base font-semibold"
+                x-text="knockMode === 'draytek_totp' ? 'iOS PortKnock（DrayTek TOTP）' : 'TOTP 动态端口敲门'"></h2>
+              <p class="text-xs text-gray-500"
+                x-text="knockMode === 'draytek_totp'
+                  ? '2 个前置固定 TCP 端口 + 2 个 RFC 6238 动态 TCP 端口（30 秒步长），可直接用 iPhone PortKnock 扫码导入。'
+                  : '启用后敲门端口按密钥与时间窗自动轮换，替代固定 4 端口；支持 TCP/UDP 与邮件/Webhook 通知。'"></p>
+            </div>
+
+            <!-- ghost_4port 配置 -->
+            <div x-show="knockMode === 'ghost_4port'" class="space-y-4">
+              <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div>
+                  <label class="block text-sm font-medium mb-1">轮换周期</label>
+                  <select x-model.number="totpKnock.period" @change="markKnockDirty()"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                    <option value="30">30 秒</option>
+                    <option value="60">60 秒</option>
+                    <option value="120">120 秒</option>
+                  </select>
+                  <p class="text-xs text-gray-500 mt-1">仅支持 30 / 60 / 120 秒</p>
+                </div>
+                <div>
+                  <label class="block text-sm font-medium mb-1">容忍窗口</label>
+                  <select x-model.number="totpKnock.window" @change="markKnockDirty()"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                    <option value="0">0（仅当前窗口）</option>
+                    <option value="1">1（当前与前后各 1 步）</option>
+                    <option value="2">2（当前与前后各 2 步）</option>
+                  </select>
+                  <p class="text-xs text-gray-500 mt-1">容忍客户端时钟小幅漂移</p>
+                </div>
+                <div>
+                  <label class="block text-sm font-medium mb-1">起始端口</label>
+                  <input type="number" x-model.number="totpKnock.port_min" min="1024" max="65535"
+                    @input="markKnockDirty()"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                </div>
+                <div>
+                  <label class="block text-sm font-medium mb-1">结束端口</label>
+                  <input type="number" x-model.number="totpKnock.port_max" min="1024" max="65535"
+                    @input="markKnockDirty()"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                </div>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label class="block text-sm font-medium mb-1">敲门协议</label>
+                  <select x-model="config.knock_protocol" @change="markKnockDirty()"
+                    class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
+                    <option value="udp">UDP（默认）</option>
+                    <option value="tcp">TCP（仅匹配 SYN 包，不回响应）</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-sm font-medium mb-1">服务器地址（域名或公网 IP）</label>
+                  <input type="text" x-model.trim="totpKnock.server" @input="markKnockDirty()"
+                    :placeholder="totpKnock.suggested_server || 'knock.example.com 或 203.0.113.10'"
+                    autocomplete="off" spellcheck="false"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                  <p class="text-xs text-gray-500 mt-1">用于导出客户端脚本的默认 --host；留空时需在客户端用 --host 指定</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- draytek_totp 配置 -->
+            <div x-show="knockMode === 'draytek_totp'" class="space-y-4">
+              <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div>
+                  <label class="block text-sm font-medium mb-1">前置固定端口 1</label>
+                  <input type="number" x-model.number="totpKnock.prefix_port1" min="1024" max="65535"
+                    @input="markKnockDirty()"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                </div>
+                <div>
+                  <label class="block text-sm font-medium mb-1">前置固定端口 2</label>
+                  <input type="number" x-model.number="totpKnock.prefix_port2" min="1024" max="65535"
+                    @input="markKnockDirty()"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                </div>
+                <div>
+                  <label class="block text-sm font-medium mb-1">容忍窗口</label>
+                  <select x-model.number="totpKnock.window" @change="markKnockDirty()"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                    <option value="0">0（仅当前窗口）</option>
+                    <option value="1">1（当前与前后各 1 步）</option>
+                    <option value="2">2（当前与前后各 2 步）</option>
+                  </select>
+                  <p class="text-xs text-gray-500 mt-1">步长固定 30 秒（RFC 6238）</p>
+                </div>
+                <div>
+                  <label class="block text-sm font-medium mb-1">服务器地址（域名或公网 IP）</label>
+                  <input type="text" x-model.trim="totpKnock.server" @input="markKnockDirty()"
+                    :placeholder="totpKnock.suggested_server || 'knock.example.com 或 203.0.113.10'"
+                    autocomplete="off" spellcheck="false"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                </div>
+              </div>
+              <div class="bg-blue-50 border border-blue-200 rounded p-3 text-xs text-blue-800 space-y-1">
+                <p>iOS PortKnock（DrayTek TOTP）固定使用 TCP 纯 SYN（flags=0x02，无载荷）按顺序发送 4 个端口，步长固定 30 秒、6 位十进制码。</p>
+                <p>前置固定端口必须避开 1000-2999 动态端口段（以及 5443 / 面板 / 认证 / SPA 端口）。默认 5555、5556。</p>
+              </div>
+            </div>
+
+            <div class="bg-white border rounded p-3 space-y-1 text-xs text-gray-600">
+              <div>密钥状态：<span x-text="totpKnock.keys_set ? '已设置（明文不再显示）' : '未设置，请点「生成新密钥」'"></span></div>
+              <div x-show="knockMode === 'ghost_4port' && totpKnock.preview">
+                当前 4 个动态端口：<span class="font-mono text-gray-800" x-text="totpKnock.preview && totpKnock.preview.current_ports ? totpKnock.preview.current_ports.join(', ') : ''"></span>
+                <span class="ml-2">剩余 <span x-text="totpKnock.countdown"></span> 秒</span>
+              </div>
+              <div x-show="knockMode === 'draytek_totp'" class="space-y-1">
+                <div>实时 Validate 验证码（6 位）：
+                  <span class="font-mono text-base font-semibold text-gray-900 tracking-widest"
+                    x-text="totpKnock.preview && totpKnock.preview.totp_code_6 ? totpKnock.preview.totp_code_6 : '------'"></span>
+                </div>
+                <div>当前 4 步敲门序列（TCP 纯 SYN）：
+                  <span class="font-mono text-gray-800"
+                    x-text="totpKnock.preview && totpKnock.preview.current_ports ? totpKnock.preview.current_ports.join(', ') : ''"></span>
+                  <span class="ml-2">剩余 <span x-text="totpKnock.countdown"></span> 秒</span>
+                </div>
+                <div class="text-gray-500">协议固定 TCP 纯 SYN（flags=0x02，无载荷），UDP 包不会推进敲门状态。</div>
+              </div>
+              <div x-show="!totpKnock.preview">当前端口预览：生成密钥后显示</div>
+              <div>轮换线程：<span x-text="totpKnock.runtime && totpKnock.runtime.running ? '运行中' : '未运行'"></span></div>
+              <div x-show="totpKnock.runtime && totpKnock.runtime.last_error" class="text-red-600 break-all"
+                x-text="totpKnock.runtime && totpKnock.runtime.last_error"></div>
+            </div>
+
+            <div x-show="knockMode === 'draytek_totp'" class="bg-white border rounded p-3 space-y-2">
+              <p class="text-xs text-gray-700 font-medium">标准 otpauth:// 离线扫码二维码（直接用 iPhone PortKnock 扫码导入）</p>
+              <div x-show="totpKnock.exported.otpauth_qr_data_uri">
+                <p class="text-xs text-gray-600 mb-1">已导出二维码</p>
+                <img :src="totpKnock.exported.otpauth_qr_data_uri" alt="DrayTek TOTP otpauth 离线二维码"
+                  width="180" height="180" class="border rounded bg-white p-1">
+              </div>
+              <div x-show="totpKnock.generated.otpauth_qr_data_uri">
+                <p class="text-xs text-gray-600 mb-1">新密钥二维码（仅本次显示）</p>
+                <img :src="totpKnock.generated.otpauth_qr_data_uri" alt="DrayTek TOTP otpauth 离线二维码"
+                  width="180" height="180" class="border rounded bg-white p-1">
+              </div>
+              <div x-show="totpKnock.exported.otpauth_uri" class="text-xs text-gray-500 break-all"
+                x-text="totpKnock.exported.otpauth_uri"></div>
+            </div>
+
+            <div x-show="totpKnock.generated.secret" class="bg-yellow-50 border border-yellow-200 rounded p-3 space-y-2">
+              <p class="text-xs text-yellow-800 font-medium">新 TOTP 密钥已写入 0600 文件。下面只显示这一次，刷新页面后不再显示明文，请立即复制或下载客户端脚本。</p>
+              <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">Base32 密钥</label>
+                <textarea readonly x-model="totpKnock.generated.secret" rows="2"
+                  autocomplete="off" spellcheck="false" autocapitalize="off"
+                  class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">标准 otpauth:// URI（仅本次显示）</label>
+                <textarea readonly x-model="totpKnock.generated.otpauth_uri" rows="2"
+                  autocomplete="off" spellcheck="false" autocapitalize="off"
+                  class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-gray-600 mb-1">客户端 Python 脚本</label>
+                <textarea readonly x-model="totpKnock.generated.client_script" rows="8"
+                  autocomplete="off" spellcheck="false" autocapitalize="off"
+                  class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+              </div>
+              <div x-show="totpKnock.generated.qr_data_uri">
+                <p class="text-xs text-gray-600 mb-1">离线二维码（totpknock:// URI）</p>
+                <img :src="totpKnock.generated.qr_data_uri" alt="TOTP 动态敲门离线二维码"
+                  width="180" height="180" class="border rounded bg-white p-1">
+              </div>
+            </div>
+
+            <div x-show="totpKnock.exported.client_script" class="bg-white border rounded p-3 space-y-2">
+              <p class="text-xs text-gray-700 font-medium">动态敲门客户端脚本（纯 Python 3 零依赖，支持 --host 与 --protocol udp|tcp）</p>
+              <div class="flex items-center gap-2 flex-wrap">
+                <button type="button" @click="toggleTotpQr()"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">
+                  <span x-text="totpKnock.exported.qr_visible ? '隐藏离线二维码' : '显示离线二维码'"></span>
+                </button>
+              </div>
+              <div x-show="totpKnock.exported.qr_visible" class="pt-1">
+                <img :src="totpKnock.exported.qr_data_uri" alt="TOTP 动态敲门离线二维码"
+                  width="180" height="180" class="border rounded bg-white p-1">
+              </div>
+              <textarea readonly x-model="totpKnock.exported.client_script" rows="8"
+                autocomplete="off" spellcheck="false" autocapitalize="off"
+                class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+              <div class="text-xs text-gray-500 break-all" x-text="totpKnock.exported.client_uri"></div>
+            </div>
+
+            <div x-show="totpKnock.error" class="text-xs text-red-600" x-text="totpKnock.error"></div>
+            <div x-show="totpKnock.message" class="text-xs text-green-700" x-text="totpKnock.message"></div>
+
+            <div class="flex items-center gap-3 flex-wrap pt-1">
+              <button type="button" @click="saveTotpKnockConfig()" :disabled="totpKnock.saving"
+                class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+                <span x-text="totpKnock.saving ? '保存中...' : '保存 TOTP 配置'"></span>
+              </button>
+              <span x-show="knockDirty" class="text-xs text-amber-600">有未保存改动</span>
+              <span x-show="knockMessage" class="text-xs text-green-700" x-text="knockMessage"></span>
+              <button type="button" @click="generateTotpSecret()" :disabled="totpKnock.generating"
+                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+                <span x-text="totpKnock.generating ? '生成中...' : '生成新密钥'"></span>
+              </button>
+              <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"
+                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+                <span x-text="totpKnock.exporting ? '导出中...' : '导出客户端脚本 / 二维码'"></span>
+              </button>
+              <button type="button" @click="downloadTotpClient()" :disabled="totpKnock.exporting"
+                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+                <span>下载 totp_knock_client.py</span>
+              </button>
+              <button type="button" @click="copyTotpClientScript()"
+                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 transition-colors">
+                <span>复制脚本</span>
+              </button>
+              <button type="button" @click="clearGeneratedTotpSecret()"
+                x-show="totpKnock.generated.secret || totpKnock.exported.client_script"
+                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 transition-colors">
+                <span>清空敏感显示</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子标签 2：SPA 单包授权 -->
+        <div x-show="knockTab === 'spa'" class="space-y-4">
         <!-- SPA 单包授权（fwknop 兼容）：发一个加密 UDP 包即授权，不必按序敲 4 个端口 -->
         <div class="bg-gray-50 border rounded-lg p-5 mt-8 space-y-4">
           <div class="flex items-center justify-between">
@@ -996,6 +1287,24 @@
               <input type="number" x-model.number="spa.max_skew" min="10" max="600"
                 class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
               <p class="text-xs text-gray-500 mt-1">包内时间戳允许的偏差，可填 10 ~ 600</p>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label class="block text-sm font-medium mb-1">服务器地址（域名或公网 IP）</label>
+              <input type="text" x-model.trim="spa.server"
+                :placeholder="spa.suggested_server || 'knock.example.com 或 203.0.113.10'"
+                autocomplete="off" spellcheck="false"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              <p class="text-xs text-gray-500 mt-1">写入 .fwknoprc 的 SPA_SERVER；留空时导出会优先自动带入建议地址，否则请先填写服务器地址</p>
+            </div>
+            <div>
+              <label class="block text-sm font-medium mb-1">配置节名（默认 ghost-firewall）</label>
+              <input type="text" x-model.trim="spa.stanza" placeholder="ghost-firewall"
+                autocomplete="off" spellcheck="false"
+                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+              <p class="text-xs text-gray-500 mt-1">官方 .fwknoprc 顶部保留空 [default] 全局节，具体配置写入此具名节（iOS PortKnock 只识别具名节）；仅允许字母、数字、点、下划线和短横线，最多 48 字符</p>
             </div>
           </div>
 
@@ -1038,6 +1347,35 @@
                 autocomplete="off" spellcheck="false" autocapitalize="off"
                 class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
             </div>
+            <div x-show="spa.generated.qr_data_uri">
+              <p class="text-xs text-gray-600 mb-1">离线二维码（内容为完整 .fwknoprc，请勿截图外传）</p>
+              <img :src="spa.generated.qr_data_uri" alt="fwknoprc 离线二维码"
+                width="180" height="180" class="border rounded bg-white p-1">
+            </div>
+          </div>
+
+          <div x-show="spa.exported.fwknoprc" class="bg-white border rounded p-3 space-y-2">
+            <p class="text-xs text-gray-700 font-medium">官方 .fwknoprc（含密钥明文，请保存到客户端并执行 chmod 600 ~/.fwknoprc）</p>
+            <div class="flex items-center gap-2 flex-wrap">
+              <button type="button" @click="downloadSpaFwknoprc()"
+                class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">下载 fwknoprc 文件</button>
+              <button type="button" @click="copySpaFwknoprc()"
+                class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">复制 .fwknoprc</button>
+              <button type="button" @click="copySpaClientCommand()"
+                class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">复制 fwknop 命令</button>
+              <button type="button" @click="toggleSpaQr()"
+                class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">
+                <span x-text="spa.exported.qr_visible ? '隐藏离线二维码' : '显示离线二维码'"></span>
+              </button>
+            </div>
+            <div x-show="spa.exported.qr_visible" class="pt-1">
+              <img :src="spa.exported.qr_data_uri" alt="fwknoprc 离线二维码"
+                width="180" height="180" class="border rounded bg-white p-1">
+            </div>
+            <textarea readonly x-model="spa.exported.fwknoprc" rows="6"
+              autocomplete="off" spellcheck="false" autocapitalize="off"
+              class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+            <div class="text-xs text-gray-500 break-all" x-text="spa.exported.client_command"></div>
           </div>
 
           <div x-show="spa.error" class="text-xs text-red-600" x-text="spa.error"></div>
@@ -1052,13 +1390,20 @@
               class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
               <span x-text="spa.generating ? '生成中...' : '生成新密钥'"></span>
             </button>
+            <button type="button" @click="exportSpaFwknoprc()" :disabled="spa.exporting" x-show="spa.keys_set"
+              class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
+              <span x-text="spa.exporting ? '导出中...' : '导出官方 .fwknoprc'"></span>
+            </button>
             <button type="button" @click="clearGeneratedSpaKeys()" x-show="spa.generated.key_b64"
               class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
               <span>清空密钥显示</span>
             </button>
           </div>
         </div>
+        </div>
 
+        <!-- 子标签 3：敲门成功通知 -->
+        <div x-show="knockTab === 'notify'">
         <!-- 敲门成功通知（邮件与 Webhook 两个通道可独立开关，也可以同时开） -->
         <div class="bg-gray-50 border rounded-lg p-5 mt-8 space-y-4">
           <div class="flex items-center justify-between flex-wrap gap-2">
@@ -1270,6 +1615,7 @@
               <span x-text="knockNotify.saving ? '保存中...' : '保存通知配置'"></span>
             </button>
           </div>
+        </div>
         </div>
       </div>
 
@@ -3499,7 +3845,8 @@
         <!-- ── 认证网关总开关 ────────────────────────────────────
              v0.8.0 之前整个网关（开关/端口/超时/LAN 豁免）在界面上
              完全不存在，只能手工改配置文件 —— 现在补上。 -->
-        <div class="bg-gray-50 border rounded-lg p-5 mb-6">
+        <div class="bg-gray-50 border rounded-lg p-5 mb-6"
+             x-show="rpTab === 'rules'">
           <!-- 配置说「已启用」而公网入口实际没人听：面板不能只显示前者。
                .224 实测就是这个组合（conf 文件已删、8443 无人监听、界面显示已启用），
                没有这条告警用户完全看不出来自己已经失联。 -->
@@ -3605,10 +3952,13 @@
         </div>
 
         <!-- 子标签 -->
-        <div class="flex gap-2 mb-6">
+        <div class="flex flex-wrap gap-2 mb-6">
           <button @click="rpTab = 'rules'"
             :class="rpTab === 'rules' ? 'bg-black text-white' : 'bg-gray-200 text-gray-600'"
-            class="px-4 py-2 rounded text-sm font-medium transition-colors">反代规则</button>
+            class="px-4 py-2 rounded text-sm font-medium transition-colors">认证网关规则</button>
+          <button @click="rpTab = 'standalone'"
+            :class="rpTab === 'standalone' ? 'bg-black text-white' : 'bg-gray-200 text-gray-600'"
+            class="px-4 py-2 rounded text-sm font-medium transition-colors">独立反代</button>
           <button @click="rpTab = 'certs'"
             :class="rpTab === 'certs' ? 'bg-black text-white' : 'bg-gray-200 text-gray-600'"
             class="px-4 py-2 rounded text-sm font-medium transition-colors">SSL 证书</button>
@@ -3904,6 +4254,255 @@
                     <dt class="text-xs text-gray-400">根绝对路径改写</dt>
                     <dd :class="rule.rewrite_root_paths ? 'text-green-600' : 'text-gray-400'"
                         x-text="rule.rewrite_root_paths ? '已开启' : '已关闭'"></dd>
+                  </div>
+                </dl>
+              </div>
+            </template>
+          </div>
+        </div>
+
+        <!-- ===== 独立反代（免认证网关登录） ===== -->
+        <div x-show="rpTab === 'standalone'">
+          <div class="nf-hint mb-4">
+            独立端口运行、不经过认证网关登录页，适合 Emby / HomeAssistant App、WebDAV、公开站点或 Webhook；默认仍受敲门/SPA 保护，可复用 SSL 证书库与禁 IP 直连。
+          </div>
+
+          <div class="flex items-center justify-between mb-6 flex-wrap gap-3">
+            <div class="flex gap-2">
+              <button @click="testNginxConfig()" :disabled="rp.loading || sp.loading"
+                class="px-4 py-2 border border-black rounded text-sm hover:bg-gray-50 disabled:opacity-50 transition-colors">
+                测试配置
+              </button>
+              <button @click="reloadNginx()" :disabled="rp.loading || sp.loading"
+                class="px-4 py-2 border border-black rounded text-sm hover:bg-gray-50 disabled:opacity-50 transition-colors">
+                重载 Nginx
+              </button>
+            </div>
+            <button @click="newSpRule()"
+              class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 transition-colors">
+              添加独立反代规则
+            </button>
+          </div>
+          <p class="text-xs text-gray-500 mb-4">
+            独立反代规则保存时会写入独立的 nginx 配置文件并同步放行对应端口，不修改认证网关配置。
+          </p>
+
+          <template x-if="spEditingRule">
+          <div x-transition class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-4">
+            <h3 class="font-semibold" x-text="spEditingRule._editIndex !== undefined ? '编辑独立反代规则' : '添加独立反代规则'"></h3>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-sm font-medium mb-1">规则名称 <span class="text-red-500">*</span></label>
+                <input type="text" x-model="spEditingRule.name" placeholder="例如 Emby" maxlength="64" class="w-full">
+              </div>
+
+              <div>
+                <label class="block text-sm font-medium mb-1">监听端口 <span class="text-red-500">*</span>
+                  <span class="text-gray-400 font-normal">1-65535</span></label>
+                <input type="number" x-model.number="spEditingRule.listen_port" min="1" max="65535"
+                  placeholder="例如 8445" class="w-full nf-mono">
+                <p class="text-xs text-red-500 mt-1"
+                   x-show="spPortConflict(spEditingRule)" x-cloak
+                   x-text="spPortConflict(spEditingRule)"></p>
+              </div>
+
+              <div class="md:col-span-2">
+                <label class="block text-sm font-medium mb-1">访问域名
+                  <span class="text-gray-400 font-normal">开启禁 IP 直连或同端口多条规则时必填</span></label>
+                <input type="text" x-model="spEditingRule.domain" placeholder="例如 emby.example.com"
+                  maxlength="253" class="w-full nf-mono">
+                <p class="text-xs text-gray-400 mt-1">只填域名，不带 http://、端口或路径；域名大小写与末尾点号会被自动规范化。</p>
+              </div>
+
+              <div>
+                <label class="block text-sm font-medium mb-1">目标协议</label>
+                <select x-model="spEditingRule.target_protocol" class="w-full">
+                  <option value="http">http</option>
+                  <option value="https">https</option>
+                </select>
+              </div>
+
+              <div>
+                <label class="block text-sm font-medium mb-1">请求体上限
+                  <span class="text-gray-400 font-normal">默认 100m</span></label>
+                <input type="text" x-model="spEditingRule.client_max_body_size"
+                  placeholder="100m" class="w-full nf-mono">
+              </div>
+
+              <div>
+                <label class="block text-sm font-medium mb-1">目标主机 <span class="text-red-500">*</span></label>
+                <input type="text" x-model="spEditingRule.target_host" placeholder="192.168.100.50"
+                  class="w-full nf-mono">
+              </div>
+
+              <div>
+                <label class="block text-sm font-medium mb-1">目标端口 <span class="text-red-500">*</span></label>
+                <input type="number" x-model.number="spEditingRule.target_port" min="1" max="65535"
+                  placeholder="8096" class="w-full nf-mono">
+              </div>
+
+              <div>
+                <label class="block text-sm font-medium mb-1">SSL 证书
+                  <span class="text-gray-400 font-normal">留空跟随全局默认证书</span></label>
+                <select x-model="spEditingRule.cert_id" :disabled="!spEditingRule.ssl_enabled" class="w-full">
+                  <option value="">跟随全局默认证书</option>
+                  <template x-for="cert in (sp.certificates || [])" :key="cert.id">
+                    <option :value="cert.id" x-text="cert.domain + (cert.days_remaining >= 0 ? '（剩余 ' + cert.days_remaining + ' 天）' : '')"></option>
+                  </template>
+                </select>
+              </div>
+
+              <div>
+                <label class="block text-sm font-medium mb-1">访问控制</label>
+                <select x-model="spEditingRule.access_mode" class="w-full">
+                  <option value="lan_only">仅内网（LAN 网段 + 本机）</option>
+                  <option value="knock_required">敲门直连（默认，先敲门/SPA 再访问）</option>
+                  <option value="public_direct">公网直放（免敲门，高风险）</option>
+                </select>
+              </div>
+
+              <div class="md:col-span-2">
+                <label class="block text-sm font-medium mb-1">备注
+                  <span class="text-gray-400 font-normal">最多 200 字符</span></label>
+                <input type="text" x-model="spEditingRule.comment" maxlength="200" class="w-full">
+              </div>
+            </div>
+
+            <div x-show="spEditingRule.access_mode === 'public_direct'" x-cloak
+                 class="p-3 border border-red-300 bg-red-50 rounded text-sm text-red-800">
+              <span class="font-semibold">高风险：</span>公网直放会跳过端口敲门与 SPA，任何来源都可直接访问该端口（仍受防火墙国外 IP 拦截约束）。仅在确实需要公开站点或 Webhook 时选择。
+            </div>
+
+            <p class="text-xs text-red-500"
+               x-show="spRuleError(spEditingRule)" x-cloak
+               x-text="spRuleError(spEditingRule)"></p>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t">
+              <div class="nf-switch-row">
+                <label class="flex items-start gap-3 cursor-pointer">
+                  <input type="checkbox" x-model="spEditingRule.ssl_enabled" class="mt-1">
+                  <span>
+                    <span class="block text-sm font-medium">启用 HTTPS</span>
+                    <span class="block text-xs text-gray-400">关闭后走明文 HTTP，不能开启禁 IP 直连</span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="nf-switch-row">
+                <label class="flex items-start gap-3 cursor-pointer">
+                  <input type="checkbox" x-model="spEditingRule.reject_direct_ip"
+                         :disabled="!spEditingRule.ssl_enabled" class="mt-1">
+                  <span>
+                    <span class="block text-sm font-medium">禁止 IP 直连（仅允许已配置域名）</span>
+                    <span class="block text-xs text-gray-400">TLS 握手级拒绝 IP 与未知域名访问，必须启用 HTTPS 并填写域名</span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="nf-switch-row">
+                <label class="flex items-start gap-3 cursor-pointer">
+                  <input type="checkbox" x-model="spEditingRule.websocket" class="mt-1">
+                  <span>
+                    <span class="block text-sm font-medium">WebSocket</span>
+                    <span class="block text-xs text-gray-400">Emby / HomeAssistant / WebDAV 等长期连接服务建议开启</span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="nf-switch-row">
+                <label class="flex items-start gap-3 cursor-pointer">
+                  <input type="checkbox" x-model="spEditingRule.enabled" class="mt-1">
+                  <span>
+                    <span class="block text-sm font-medium">启用这条规则</span>
+                    <span class="block text-xs text-gray-400">停用后不写入 nginx，也不放行防火墙端口</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="flex gap-2 pt-2">
+              <button type="button" class="px-5 py-2 bg-black text-white rounded text-sm disabled:opacity-50"
+                @click="saveSpRule()" :disabled="sp.loading || !spRuleFormValid()">
+                <span x-text="spEditingRule._editIndex !== undefined ? '保存修改' : '添加规则'"></span>
+              </button>
+              <button type="button" class="px-4 py-2 border rounded text-sm"
+                @click="cancelSpEdit()">取消</button>
+            </div>
+          </div>
+          </template>
+
+          <div x-show="sp.rules.length === 0 && !sp.loading" class="bg-gray-50 border rounded-lg p-8 text-center">
+            <p class="text-gray-500">暂无独立反代规则</p>
+          </div>
+
+          <div class="space-y-4">
+            <template x-for="(rule, index) in sp.rules" :key="rule.id || index">
+              <div class="bg-gray-50 border rounded-lg p-5">
+                <div class="flex flex-col sm:flex-row items-stretch sm:items-start justify-between gap-3 mb-3">
+                  <div class="min-w-0">
+                    <h3 class="font-bold flex items-center gap-2 flex-wrap">
+                      <span x-text="rule.name || '(未命名规则)'"></span>
+                      <span x-show="!rule.enabled"
+                        class="text-xs px-2 py-0.5 rounded bg-gray-200 text-gray-500">已停用</span>
+                      <span class="text-xs px-2 py-0.5 rounded"
+                        :class="{
+                          'bg-gray-200 text-gray-600': rule.access_mode === 'lan_only',
+                          'bg-blue-100 text-blue-700': rule.access_mode === 'knock_required',
+                          'bg-red-100 text-red-700': rule.access_mode === 'public_direct'
+                        }"
+                        x-text="spAccessModeLabel(rule.access_mode)"></span>
+                    </h3>
+                    <p class="text-sm mt-1 nf-mono text-gray-600 break-words"
+                       x-text="rule.access_url"></p>
+                  </div>
+                  <div class="flex flex-wrap gap-2 shrink-0">
+                    <button @click="toggleSpRule(rule)" :disabled="sp.loading"
+                      class="px-3 py-1 border rounded text-xs hover:bg-gray-100 disabled:opacity-50 transition-colors"
+                      x-text="rule.enabled ? '停用' : '启用'"></button>
+                    <button @click="editSpRule(index)" :disabled="sp.loading"
+                      class="px-3 py-1 border rounded text-xs hover:bg-gray-100 disabled:opacity-50 transition-colors">编辑</button>
+                    <button @click="deleteSpRule(rule)" :disabled="sp.loading"
+                      class="px-3 py-1 border border-red-300 text-red-600 rounded text-xs hover:bg-red-50 disabled:opacity-50 transition-colors">删除</button>
+                  </div>
+                </div>
+
+                <dl class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 mt-3 pt-3 border-t text-sm">
+                  <div>
+                    <dt class="text-xs text-gray-400">监听端口</dt>
+                    <dd class="nf-mono text-gray-700"
+                        x-text="(rule.ssl_enabled ? 'https://' : 'http://') + ':' + rule.listen_port"></dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs text-gray-400">目标</dt>
+                    <dd class="nf-mono text-gray-700 break-words"
+                        x-text="(rule.target_protocol || 'http') + '://' + rule.target_host + ':' + rule.target_port"></dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs text-gray-400">访问模式</dt>
+                    <dd class="text-gray-700" x-text="spAccessModeLabel(rule.access_mode)"></dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs text-gray-400">禁止 IP 直连</dt>
+                    <dd :class="rule.reject_direct_ip ? 'text-green-600' : 'text-gray-400'"
+                        x-text="rule.reject_direct_ip ? '已开启' : '已关闭'"></dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs text-gray-400">证书</dt>
+                    <dd class="text-gray-700" x-text="rule.cert_id || '跟随全局默认'"></dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs text-gray-400">WebSocket</dt>
+                    <dd :class="rule.websocket ? 'text-green-600' : 'text-gray-400'"
+                        x-text="rule.websocket ? '已开启' : '已关闭'"></dd>
+                  </div>
+                  <div>
+                    <dt class="text-xs text-gray-400">请求体上限</dt>
+                    <dd class="nf-mono text-gray-700" x-text="rule.client_max_body_size || '100m'"></dd>
+                  </div>
+                  <div x-show="rule.comment">
+                    <dt class="text-xs text-gray-400">备注</dt>
+                    <dd class="text-gray-700 break-words" x-text="rule.comment"></dd>
                   </div>
                 </dl>
               </div>

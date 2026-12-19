@@ -92,7 +92,62 @@ DEFAULT_SPA_CONFIG = {
     'source_ip_mode': 'source_only',
     # 保留旧字段供既有 API/测试消费，等于 (source_ip_mode != 'packet_ip')。
     'use_source_ip': True,
+    'server': '',
+    'stanza': 'ghost-firewall',
 }
+
+# 官方 fwknop --save-rc-stanza 把 [default] 留作空全局节，具体服务器配置放具名节；
+# iOS PortKnock 跳过 [default]，只识别下面的具名节。
+DEFAULT_SPA_STANZA = 'ghost-firewall'
+
+_SPA_STANZA_RE = re.compile(r'^[A-Za-z0-9_.-]{1,48}$')
+
+
+def validate_spa_server(raw):
+    """校验 .fwknoprc 里的 SPA_SERVER；空串合法（渲染时用占位符）。"""
+    if raw is None:
+        return ''
+    if not isinstance(raw, str):
+        raise SpaError('server 必须是字符串')
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise SpaError('server 不能包含换行或控制字符')
+    s = raw.strip()
+    if not s:
+        return ''
+    if any(c.isspace() for c in s):
+        raise SpaError('server 不能包含空白字符')
+    if any(c in s for c in ';#[]/\\'):
+        raise SpaError('server 包含非法字符')
+    if len(s) > 253:
+        raise SpaError('server 过长（最多 253 字符）')
+    try:
+        ipaddress.ip_address(s)
+        return s
+    except ValueError:
+        pass
+    if not re.match(
+            r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+            r'(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$', s):
+        raise SpaError('server 格式不合法：%r' % raw)
+    return s
+
+
+def validate_spa_stanza(raw):
+    """校验 .fwknoprc 具名节名；空值或 default 规范化为 ghost-firewall。
+
+    [default] 保留给官方文件头的空全局节；具名节写成 default 会导致
+    iOS PortKnock 跳过该节，因此一律回落为 DEFAULT_SPA_STANZA。
+    """
+    if raw is None:
+        return DEFAULT_SPA_STANZA
+    if not isinstance(raw, str):
+        raise SpaError('stanza 必须是字符串')
+    s = raw.strip()
+    if not s or s.lower() == 'default':
+        return DEFAULT_SPA_STANZA
+    if not _SPA_STANZA_RE.match(s):
+        raise SpaError('stanza 只允许 1-48 位字母、数字、点、下划线和短横线')
+    return s
 SOURCE_IP_MODES = ('source_only', 'strict_match', 'packet_ip')
 
 SPA_PORT_MIN, SPA_PORT_MAX = 1, 65535
@@ -769,6 +824,8 @@ def validate_spa_config(raw, main_config=None):
             _as_bool(raw.get('use_source_ip'), mode != 'packet_ip')
     conf['source_ip_mode'] = mode
     conf['use_source_ip'] = (mode != 'packet_ip')
+    conf['server'] = validate_spa_server(raw.get('server'))
+    conf['stanza'] = validate_spa_stanza(raw.get('stanza'))
     return conf
 
 
@@ -797,7 +854,7 @@ def spa_port_str(raw):
     return str(n)
 
 
-def build_client_command(conf):
+def build_client_command(conf, *, server_override=None, stanza_override=None):
     """给用户复制用的 fwknop 客户端命令模板（不含密钥明文）。
 
     使用上游 fwknop 真实参数：-n 指定 rc stanza，-A 协议/端口，
@@ -806,6 +863,8 @@ def build_client_command(conf):
     服务端按真实源 IP 放行）、strict_match 用 -R（自动解析公网 IP 签入包内）、
     packet_ip 用 -a <放行IP>（显式指定包内放行地址）。
     """
+    if not isinstance(conf, dict):
+        conf = {}
     port = int(conf.get('port', DEFAULT_SPA_CONFIG['port']))
     mode = _resolve_source_ip_mode(conf.get('use_source_ip'),
                                    conf.get('source_ip_mode'))
@@ -815,20 +874,31 @@ def build_client_command(conf):
         mode_args = '-a <放行IP>'
     else:
         mode_args = '-s'
-    return ('fwknop -n default --rc-file ~/.fwknoprc\n'
-            'fwknop -A %s %s -D <服务器地址> -p %d --rc-file ~/.fwknoprc'
-            % (DEFAULT_ACCESS_SERVICE, mode_args, port))
+    stanza = validate_spa_stanza(
+        stanza_override if stanza_override is not None else conf.get('stanza'))
+    server = validate_spa_server(
+        server_override if server_override is not None else conf.get('server'))
+    return ('fwknop -n %s --rc-file ~/.fwknoprc\n'
+            'fwknop -A %s %s -D %s -p %d --rc-file ~/.fwknoprc'
+            % (stanza, DEFAULT_ACCESS_SERVICE, mode_args,
+               server or '<服务器地址>', port))
 
 
-def build_fwknoprc(conf, keys=None):
+def build_fwknoprc(conf, keys=None, *, server_override=None, stanza_override=None):
     """~/.fwknoprc 片段。只有 generate-keys 那次才带密钥明文。
 
     键名与上游 fwknop v2.6 一致：KEY_BASE64 / HMAC_KEY_BASE64 /
     SPA_SERVER / SPA_SERVER_PORT / USE_HMAC / HMAC_DIGEST_TYPE /
     DIGEST_TYPE / ALLOW_IP / ACCESS。
     """
+    if not isinstance(conf, dict):
+        conf = {}
     port = int(conf.get('port', DEFAULT_SPA_CONFIG['port']))
-    server = str(conf.get('server') or '').strip() or '<服务器地址>'
+    stanza = validate_spa_stanza(
+        stanza_override if stanza_override is not None else conf.get('stanza'))
+    server_raw = (server_override if server_override is not None
+                  else conf.get('server'))
+    server = validate_spa_server(server_raw) or '<服务器地址>'
     mode = _resolve_source_ip_mode(conf.get('use_source_ip'),
                                    conf.get('source_ip_mode'))
     if mode == 'strict_match':
@@ -839,8 +909,11 @@ def build_fwknoprc(conf, keys=None):
         allow_ip = 'source'
     lines = [
         '[default]',
+        '',
+        '[%s]' % stanza,
         'SPA_SERVER %s' % server,
         'SPA_SERVER_PORT %d' % port,
+        'SPA_SERVER_PROTO udp',
         'ACCESS %s' % DEFAULT_ACCESS_SERVICE,
         'ALLOW_IP %s' % allow_ip,
     ]

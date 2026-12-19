@@ -195,10 +195,16 @@ function app() {
       webhook_on_ddns_update: false,
       webhook_ddns_include_ip: true,
     },
+    // 端口敲门页面：顶部总览 + 3 个独立子标签 + 3 档互斥模式。
+    knockTab: 'knock',
+    knockMode: 'static',
+    knockDirty: false,
+    knockMessage: '',
     spa: {
       loading: false,
       saving: false,
       generating: false,
+      exporting: false,
       error: '',
       message: '',
       enabled: false,
@@ -207,6 +213,9 @@ function app() {
       max_skew: 120,
       source_ip_mode: 'source_only',
       use_source_ip: true,
+      server: '',
+      stanza: 'ghost-firewall',
+      suggested_server: '',
       keys_set: false,
       runtime: null,
       client_command: '',
@@ -214,7 +223,46 @@ function app() {
       // 生成密钥那次的明文：只存在内存里，刷新即消失。
       // 用空对象而不是 null：x-model 会去读 generated.key_b64，
       // null 会让 Alpine 每次求值都抛 TypeError（页一开就报表达式错误）。
-      generated: { key_b64: '', hmac_key_b64: '', fwknoprc: '', client_command: '' },
+      generated: { key_b64: '', hmac_key_b64: '', fwknoprc: '', client_command: '', qr_data_uri: '' },
+      exported: {
+        fwknoprc: '', client_command: '', stanza: 'ghost-firewall', server: '',
+        qr_data_uri: '', qr_visible: false,
+      },
+    },
+    // TOTP 动态端口敲门（/api/totp-knock/*）。密钥与导出脚本含明文，
+    // 登出时由 clearSensitiveState() 一并清空。
+    totpKnock: {
+      loading: false,
+      saving: false,
+      generating: false,
+      exporting: false,
+      error: '',
+      message: '',
+      enabled: false,
+      mode: 'ghost_4port',
+      period: 30,
+      window: 1,
+      port_min: 20000,
+      port_max: 50000,
+      prefix_port1: 5555,
+      prefix_port2: 5556,
+      server: '',
+      suggested_server: '',
+      keys_set: false,
+      preview: null,
+      preview_expires_at: 0,
+      countdown: 0,
+      runtime: null,
+      generated: {
+        secret: '', client_script: '', client_uri: '',
+        filename: 'totp_knock_client.py', qr_data_uri: '',
+        otpauth_uri: '', otpauth_qr_data_uri: '', totp_code_6: '',
+      },
+      exported: {
+        client_script: '', client_uri: '',
+        filename: 'totp_knock_client.py', qr_data_uri: '', qr_visible: false,
+        otpauth_uri: '', otpauth_qr_data_uri: '', totp_code_6: '',
+      },
     },
     // WireGuard VPN（/api/wg/*）。qrModal 里的客户端配置是明文，
     // 登出时由 clearSensitiveState() 一并清空。
@@ -487,6 +535,15 @@ function app() {
     gwSaving: false,
     gwStatus: '',
 
+    // 独立反代（免认证网关登录）
+    sp: {
+      rules: [],
+      certificates: [],
+      gateway_port: 8443,
+      loading: false,
+    },
+    spEditingRule: null,
+
     rpEditingRule: null,
     rpUploading: false,
     rpUploadDomain: '',
@@ -557,6 +614,7 @@ function app() {
       await this.loadInterfaces();
       await this.loadLogdConfig();
       await this.loadDdns();
+      await this.loadTotpKnockConfig();
     },
 
     /**
@@ -688,6 +746,10 @@ function app() {
     clearSensitiveState() {
       this.config = {};
       this.rp = { rules: [], certificates: [], settings: {} };
+      if (this.sp) {
+        this.sp = { rules: [], certificates: [], gateway_port: 8443, loading: false };
+      }
+      this.spEditingRule = null;
       this.aliyun = {
         installed: false,
         configured: false,
@@ -720,6 +782,39 @@ function app() {
           peer_id: '', peer_name: '', client_conf: '', qr_data_uri: '',
         };
       }
+      if (this.spa) {
+        this.spa.generated = {
+          key_b64: '', hmac_key_b64: '', fwknoprc: '',
+          client_command: '', qr_data_uri: '',
+        };
+        this.spa.exported = {
+          fwknoprc: '', client_command: '', stanza: 'ghost-firewall', server: '',
+          qr_data_uri: '', qr_visible: false,
+        };
+        this.spa.client_command = '';
+        this.spa.fwknoprc = '';
+      }
+      if (this.totpKnock) {
+        this.totpKnock.generated = {
+          secret: '', client_script: '', client_uri: '',
+          filename: 'totp_knock_client.py', qr_data_uri: '',
+          otpauth_uri: '', otpauth_qr_data_uri: '', totp_code_6: '',
+        };
+        this.totpKnock.exported = {
+          client_script: '', client_uri: '',
+          filename: 'totp_knock_client.py', qr_data_uri: '', qr_visible: false,
+          otpauth_uri: '', otpauth_qr_data_uri: '', totp_code_6: '',
+        };
+        this.totpKnock.preview = null;
+        this.totpKnock.preview_expires_at = 0;
+        this.totpKnock.countdown = 0;
+      }
+      this.knockDirty = false;
+      this.knockMessage = '';
+      if (this._totpTimer) {
+        if (typeof clearInterval === 'function') clearInterval(this._totpTimer);
+        this._totpTimer = null;
+      }
     },
 
     async loadAllData() {
@@ -727,6 +822,8 @@ function app() {
       // 防火墙状态是默认页，先加载它（理由同 init() 里那处注释）
       try { await this.loadFirewallStatus(); } catch (_) {}
       try { await this.loadConfig(); } catch (_) {}
+      try { await this.loadSpaConfig(); } catch (_) {}
+      try { await this.loadTotpKnockConfig(); } catch (_) {}
       try { await this.loadNetworkConfig(); } catch (_) {}
       try { await this.loadWanDetect(); } catch (_) {}
       try { await this.loadInterfaces(); } catch (_) {}
@@ -931,6 +1028,7 @@ function app() {
           }
         }
         await this.loadWanDetect();
+        await this.afterKnockStaticSaved();
       } catch (e) {
         // 后端 409 CONFIG_REV_REQUIRED（2026-11-05 P1-24 起强制要求版本号）：
         // 请求里没带 config_rev —— 通常意味着这次保存用的不是从
@@ -980,6 +1078,7 @@ function app() {
             this.showToast('配置已保存', 'success');
             this.diffModal.show = false;
             this.diffModal.pendingConfig = null;
+            await this.afterKnockStaticSaved();
           } catch (e2) {
             this.showToast('保存失败: ' + e2.message, 'error');
           }
@@ -997,6 +1096,32 @@ function app() {
       this.diffModal.diff = null;
       this.diffModal.risks = [];
       this.showToast('已取消保存', 'info');
+    },
+
+    async afterKnockStaticSaved() {
+      if (this.currentNav !== 'knock') return;
+      this.knockDirty = false;
+      if (this.knockMode === 'static' && this.totpKnock && this.totpKnock.enabled) {
+        try {
+          const r = await api.post('/api/totp-knock/config', {
+            enabled: false,
+            mode: this.totpKnock.mode === 'draytek_totp' ? 'draytek_totp' : 'ghost_4port',
+            period: this.totpKnock.period,
+            window: this.totpKnock.window,
+            port_min: this.totpKnock.port_min,
+            port_max: this.totpKnock.port_max,
+            prefix_port1: this.totpKnock.prefix_port1,
+            prefix_port2: this.totpKnock.prefix_port2,
+            server: this.totpKnock.server || '',
+          });
+          this.applyTotpKnockData(unwrap(r) || {});
+          this.knockDirty = false;
+        } catch (e) {
+          this.totpKnock.error = e.message || '关闭 TOTP 动态敲门失败';
+          this.showToast(this.totpKnock.error, 'error');
+        }
+      }
+      this.knockMessage = '固定 4 端口配置已保存：请到「防火墙规则」页点击「应用规则」后生效';
     },
 
     async restoreConfig() {
@@ -2383,6 +2508,42 @@ function app() {
       }
     },
 
+    // ── 端口敲门页面：总览摘要、三档模式切换与未保存提示 ──────────
+    knockModeSummary() {
+      if (this.totpKnock && this.totpKnock.enabled) {
+        if (this.totpKnock.mode === 'draytek_totp') return 'iOS PortKnock (DrayTek TOTP)';
+        return 'TOTP 全动态 4 端口';
+      }
+      const proto = String((this.config && this.config.knock_protocol) || 'udp').toUpperCase();
+      return '固定 4 端口 (' + proto + ')';
+    },
+
+    spaSummary() {
+      if (this.spa && this.spa.enabled) return '已开启 (UDP ' + this.spa.port + ')';
+      return '未开启';
+    },
+
+    knockNotifySummary() {
+      const n = this.knockNotify || {};
+      const parts = [];
+      if (n.enabled) parts.push('邮件');
+      if (n.webhook_enabled) parts.push('Webhook');
+      return parts.length ? parts.join(' / ') : '未开启';
+    },
+
+    selectKnockMode(mode) {
+      if (!['static', 'ghost_4port', 'draytek_totp'].includes(mode)) return;
+      this.knockMode = mode;
+      if (this.totpKnock && mode !== 'static') this.totpKnock.mode = mode;
+      this.knockDirty = true;
+      this.knockMessage = '';
+    },
+
+    markKnockDirty() {
+      this.knockDirty = true;
+      this.knockMessage = '';
+    },
+
     // ── SPA 单包授权（fwknop 兼容）────────────────────────────────
     async loadSpaConfig() {
       if (this.spa.loading) return;
@@ -2398,6 +2559,9 @@ function app() {
           ? d.source_ip_mode
           : (d.use_source_ip === false ? 'packet_ip' : 'source_only');
         this.spa.use_source_ip = d.use_source_ip !== false;
+        this.spa.server = d.server || '';
+        this.spa.stanza = d.stanza || 'ghost-firewall';
+        this.spa.suggested_server = d.suggested_server || '';
         this.spa.keys_set = !!d.keys_set;
         this.spa.runtime = d.runtime || null;
         this.spa.client_command = d.client_command || '';
@@ -2425,6 +2589,8 @@ function app() {
           max_skew: Number(this.spa.max_skew || 0),
           source_ip_mode: mode,
           use_source_ip: mode !== 'packet_ip',
+          server: this.spa.server || '',
+          stanza: this.spa.stanza || 'ghost-firewall',
         });
         const d = unwrap(r) || {};
         this.spa.enabled = !!d.enabled;
@@ -2435,6 +2601,8 @@ function app() {
           ? d.source_ip_mode
           : (d.use_source_ip === false ? 'packet_ip' : mode);
         this.spa.use_source_ip = d.use_source_ip !== false;
+        this.spa.server = d.server !== undefined ? (d.server || '') : (this.spa.server || '');
+        this.spa.stanza = d.stanza || this.spa.stanza || 'ghost-firewall';
         this.spa.keys_set = !!d.keys_set;
         this.spa.runtime = d.runtime || this.spa.runtime;
         this.spa.client_command = d.client_command || this.spa.client_command;
@@ -2465,6 +2633,16 @@ function app() {
           hmac_key_b64: d.hmac_key_b64 || '',
           fwknoprc: d.fwknoprc || '',
           client_command: d.client_command || '',
+          qr_data_uri: d.qr_data_uri || '',
+        };
+        // 重新生成后旧的导出结果属于已失效密钥，必须同步清空。
+        this.spa.exported = {
+          fwknoprc: '',
+          client_command: '',
+          stanza: this.spa.stanza || 'ghost-firewall',
+          server: '',
+          qr_data_uri: '',
+          qr_visible: false,
         };
         this.spa.keys_set = true;
         this.spa.message = d.message || '密钥已生成，请立即复制保存';
@@ -2479,7 +2657,348 @@ function app() {
 
     clearGeneratedSpaKeys() {
       this.spa.generated = { key_b64: '', hmac_key_b64: '', fwknoprc: '', client_command: '' };
+      this.spa.generated.qr_data_uri = '';
       this.spa.message = '已清空页面中的密钥明文显示';
+    },
+
+    async exportSpaFwknoprc() {
+      if (this.spa.exporting) return;
+      this.spa.exporting = true;
+      this.spa.error = '';
+      this.spa.message = '';
+      if (!this.spa.server && this.spa.suggested_server) {
+        this.spa.server = this.spa.suggested_server;
+      }
+      if (!this.spa.server) {
+        this.spa.exporting = false;
+        this.spa.error = '请先填写服务器地址（域名或公网 IP），再导出官方 .fwknoprc';
+        this.showToast(this.spa.error, 'error');
+        return;
+      }
+      try {
+        const r = await api.post('/api/spa/export-fwknoprc', {
+          server: this.spa.server || '',
+          stanza: this.spa.stanza || 'ghost-firewall',
+        });
+        const d = unwrap(r) || {};
+        this.spa.exported = {
+          fwknoprc: d.fwknoprc || '',
+          client_command: d.client_command || '',
+          stanza: d.stanza || 'ghost-firewall',
+          server: d.server || '',
+          qr_data_uri: d.qr_data_uri || '',
+          qr_visible: false,
+        };
+        this.spa.message = '已导出官方 .fwknoprc（含密钥明文，请妥善保存）';
+      } catch (e) {
+        this.spa.error = e.message || '导出 .fwknoprc 失败';
+        this.showToast(this.spa.error, 'error');
+      } finally {
+        this.spa.exporting = false;
+      }
+    },
+
+    downloadSpaFwknoprc() {
+      const text = this.spa.exported.fwknoprc || '';
+      if (!text) {
+        this.showToast('没有可下载的 .fwknoprc', 'error');
+        return;
+      }
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'fwknoprc';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      this.showToast('fwknoprc 已下载', 'success');
+    },
+
+    async copySpaFwknoprc() {
+      const text = this.spa.exported.fwknoprc || '';
+      if (!text) {
+        this.showToast('没有可复制的 .fwknoprc', 'error');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        this.showToast('fwknoprc 已复制', 'success');
+      } catch (e) {
+        this.showToast('复制失败，请手动选择文本复制', 'error');
+      }
+    },
+
+    async copySpaClientCommand() {
+      const text = this.spa.exported.client_command || this.spa.client_command || '';
+      if (!text) {
+        this.showToast('没有可复制的 fwknop 命令', 'error');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        this.showToast('fwknop 命令已复制', 'success');
+      } catch (e) {
+        this.showToast('复制失败，请手动选择文本复制', 'error');
+      }
+    },
+
+    toggleSpaQr() {
+      this.spa.exported.qr_visible = !this.spa.exported.qr_visible;
+    },
+
+    // ── TOTP 动态端口敲门（/api/totp-knock/*）────────────────────
+    startTotpTimer() {
+      if (this._totpTimer) return;
+      if (typeof setInterval !== 'function') return;
+      this._totpTimer = setInterval(() => {
+        const p = this.totpKnock && this.totpKnock.preview;
+        if (!p || !this.totpKnock.preview_expires_at) return;
+        const left = Math.ceil((this.totpKnock.preview_expires_at - Date.now()) / 1000);
+        this.totpKnock.countdown = left > 0 ? left : 0;
+        if (left <= 0 && !this.totpKnock.loading) {
+          this.loadTotpKnockConfig();
+        }
+      }, 1000);
+      if (this._totpTimer && typeof this._totpTimer.unref === 'function') {
+        this._totpTimer.unref();
+      }
+    },
+
+    applyTotpKnockData(d) {
+      const data = d || {};
+      this.totpKnock.enabled = !!data.enabled;
+      this.totpKnock.mode = data.mode === 'draytek_totp' ? 'draytek_totp' : 'ghost_4port';
+      const period = Number(data.period);
+      this.totpKnock.period = [30, 60, 120].includes(period) ? period : 30;
+      const win = Number(data.window);
+      this.totpKnock.window = [0, 1, 2].includes(win) ? win : 1;
+      this.totpKnock.port_min = Number(data.port_min || 20000);
+      this.totpKnock.port_max = Number(data.port_max || 50000);
+      this.totpKnock.prefix_port1 = Number(data.prefix_port1 || 5555);
+      this.totpKnock.prefix_port2 = Number(data.prefix_port2 || 5556);
+      this.totpKnock.server = data.server || '';
+      if (!this.knockDirty) {
+        this.knockMode = this.totpKnock.enabled ? this.totpKnock.mode : 'static';
+      }
+      this.totpKnock.suggested_server = data.suggested_server || '';
+      this.totpKnock.keys_set = !!data.keys_set;
+      this.totpKnock.runtime = data.runtime || null;
+      this.totpKnock.preview = data.preview || null;
+      if (this.totpKnock.preview) {
+        const rem = Number(this.totpKnock.preview.remaining || 0);
+        this.totpKnock.countdown = rem > 0 ? rem : 0;
+        this.totpKnock.preview_expires_at = Date.now() + Math.max(0, rem) * 1000;
+      } else {
+        this.totpKnock.countdown = 0;
+        this.totpKnock.preview_expires_at = 0;
+      }
+      this.startTotpTimer();
+    },
+
+    async loadTotpKnockConfig() {
+      if (this.totpKnock.loading) return;
+      this.totpKnock.loading = true;
+      try {
+        const r = await api.get('/api/totp-knock/config');
+        this.applyTotpKnockData(unwrap(r) || {});
+      } catch (e) {
+        this.totpKnock.error = e.message || '读取 TOTP 配置失败';
+      } finally {
+        this.totpKnock.loading = false;
+      }
+    },
+
+    async saveTotpKnockConfig() {
+      if (this.totpKnock.saving) return;
+      this.totpKnock.saving = true;
+      this.totpKnock.error = '';
+      this.totpKnock.message = '';
+      try {
+        const period = [30, 60, 120].includes(Number(this.totpKnock.period))
+          ? Number(this.totpKnock.period) : 30;
+        const win = [0, 1, 2].includes(Number(this.totpKnock.window))
+          ? Number(this.totpKnock.window) : 1;
+        const mode = this.knockMode === 'draytek_totp' ? 'draytek_totp' : 'ghost_4port';
+        const r = await api.post('/api/totp-knock/config', {
+          enabled: true,
+          mode: mode,
+          period: mode === 'draytek_totp' ? 30 : period,
+          window: win,
+          port_min: Number(this.totpKnock.port_min || 0),
+          port_max: Number(this.totpKnock.port_max || 0),
+          prefix_port1: Number(this.totpKnock.prefix_port1 || 0),
+          prefix_port2: Number(this.totpKnock.prefix_port2 || 0),
+          server: this.totpKnock.server || '',
+        });
+        this.knockDirty = false;
+        this.applyTotpKnockData(unwrap(r) || {});
+        this.totpKnock.message = '保存成功：TOTP 配置已保存，请到「防火墙规则」页点击「应用规则」后生效';
+        this.knockMessage = this.totpKnock.message;
+        this.showToast('TOTP 配置已保存', 'success');
+      } catch (e) {
+        this.totpKnock.error = e.message || '保存 TOTP 配置失败';
+        this.showToast(this.totpKnock.error, 'error');
+      } finally {
+        this.totpKnock.saving = false;
+      }
+    },
+
+    async generateTotpSecret() {
+      if (this.totpKnock.generating) return;
+      if (this.totpKnock.keys_set && !confirm('已有 TOTP 密钥。重新生成会使旧密钥与已导出的客户端立即失效，确定继续吗？')) {
+        return;
+      }
+      this.totpKnock.generating = true;
+      this.totpKnock.error = '';
+      this.totpKnock.message = '';
+      try {
+        const r = await api.post('/api/totp-knock/generate-secret', {});
+        const d = unwrap(r) || {};
+        this.totpKnock.generated = {
+          secret: d.secret || '',
+          client_script: d.client_script || '',
+          client_uri: d.client_uri || '',
+          filename: d.filename || 'totp_knock_client.py',
+          qr_data_uri: d.qr_data_uri || '',
+          otpauth_uri: d.otpauth_uri || '',
+          otpauth_qr_data_uri: d.otpauth_qr_data_uri || '',
+          totp_code_6: d.totp_code_6 || '',
+        };
+        this.totpKnock.exported = {
+          client_script: d.client_script || '',
+          client_uri: d.client_uri || '',
+          filename: d.filename || 'totp_knock_client.py',
+          qr_data_uri: d.qr_data_uri || '',
+          qr_visible: false,
+          otpauth_uri: d.otpauth_uri || '',
+          otpauth_qr_data_uri: d.otpauth_qr_data_uri || '',
+          totp_code_6: d.totp_code_6 || '',
+        };
+        if (d.preview) {
+          this.totpKnock.preview = d.preview;
+          const rem = Number(d.preview.remaining || 0);
+          this.totpKnock.countdown = rem > 0 ? rem : 0;
+          this.totpKnock.preview_expires_at = Date.now() + Math.max(0, rem) * 1000;
+          this.startTotpTimer();
+        } else {
+          this.totpKnock.preview = null;
+          this.totpKnock.countdown = 0;
+          this.totpKnock.preview_expires_at = 0;
+          await this.loadTotpKnockConfig();
+        }
+        if (d.runtime) {
+          this.totpKnock.runtime = d.runtime;
+        }
+        this.totpKnock.keys_set = true;
+        this.totpKnock.message = d.message || 'TOTP 密钥已生成，请立即保存';
+        this.showToast('TOTP 密钥已生成', 'success');
+      } catch (e) {
+        this.totpKnock.error = e.message || '生成 TOTP 密钥失败';
+        this.showToast(this.totpKnock.error, 'error');
+      } finally {
+        this.totpKnock.generating = false;
+      }
+    },
+
+    async exportTotpClient() {
+      if (this.totpKnock.exporting) return;
+      this.totpKnock.exporting = true;
+      this.totpKnock.error = '';
+      this.totpKnock.message = '';
+      try {
+        const r = await api.post('/api/totp-knock/export-client', {
+          server: this.totpKnock.server || '',
+        });
+        const d = unwrap(r) || {};
+        this.totpKnock.exported = {
+          client_script: d.client_script || '',
+          client_uri: d.client_uri || '',
+          filename: d.filename || 'totp_knock_client.py',
+          qr_data_uri: d.qr_data_uri || '',
+          qr_visible: false,
+          otpauth_uri: d.otpauth_uri || '',
+          otpauth_qr_data_uri: d.otpauth_qr_data_uri || '',
+          totp_code_6: d.totp_code_6 || '',
+        };
+        this.totpKnock.message = '已导出动态敲门客户端脚本与离线二维码';
+      } catch (e) {
+        this.totpKnock.error = e.message || '导出 TOTP 客户端失败';
+        this.showToast(this.totpKnock.error, 'error');
+      } finally {
+        this.totpKnock.exporting = false;
+      }
+    },
+
+    async downloadTotpClient() {
+      if (this.totpKnock.exporting) return;
+      this.totpKnock.exporting = true;
+      this.totpKnock.error = '';
+      try {
+        const resp = await fetch('/api/totp-knock/export-client', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ format: 'file', server: this.totpKnock.server || '' }),
+        });
+        if (!resp.ok) {
+          let msg = '下载失败';
+          try {
+            const j = await resp.json();
+            if (j && j.message) msg = j.message;
+          } catch (_) {}
+          throw new Error(msg);
+        }
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'totp_knock_client.py';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        this.showToast('客户端脚本已下载', 'success');
+      } catch (e) {
+        this.totpKnock.error = e.message || '下载客户端脚本失败';
+        this.showToast(this.totpKnock.error, 'error');
+      } finally {
+        this.totpKnock.exporting = false;
+      }
+    },
+
+    async copyTotpClientScript() {
+      const text = this.totpKnock.exported.client_script
+        || this.totpKnock.generated.client_script || '';
+      if (!text) {
+        this.showToast('没有可复制的客户端脚本', 'error');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        this.showToast('客户端脚本已复制', 'success');
+      } catch (e) {
+        this.showToast('复制失败，请手动选择文本复制', 'error');
+      }
+    },
+
+    toggleTotpQr() {
+      this.totpKnock.exported.qr_visible = !this.totpKnock.exported.qr_visible;
+    },
+
+    clearGeneratedTotpSecret() {
+      this.totpKnock.generated = {
+        secret: '', client_script: '', client_uri: '',
+        filename: 'totp_knock_client.py', qr_data_uri: '',
+        otpauth_uri: '', otpauth_qr_data_uri: '', totp_code_6: '',
+      };
+      this.totpKnock.exported = {
+        client_script: '', client_uri: '',
+        filename: 'totp_knock_client.py', qr_data_uri: '', qr_visible: false,
+        otpauth_uri: '', otpauth_qr_data_uri: '', totp_code_6: '',
+      };
+      this.totpKnock.message = '已清空页面中的密钥与脚本显示';
     },
 
     // ── WireGuard VPN（/api/wg/*）────────────────────────────────
@@ -3263,6 +3782,8 @@ function app() {
         await this.loadDnsProviders();
         // 网关状态一并拉取：开关联入页就能看到，不用再点一次刷新
         await this.loadGatewayStatus();
+        // 独立反代规则与认证网关完全分开加载
+        await this.loadStandaloneProxy();
       } catch (e) {
         this.showToast('加载反代配置失败: ' + e.message, 'error');
       } finally {
@@ -3968,6 +4489,238 @@ function app() {
         this.rp.loading = false;
       }
     },
+
+    // ===== 独立反代（免认证网关登录） =====
+    async loadStandaloneProxy() {
+      if (!this.sp) {
+        this.sp = { rules: [], certificates: [], gateway_port: 8443, loading: false };
+      }
+      try {
+        const resp = await api.get('/api/standalone-proxy/rules');
+        const d = unwrap(resp) || {};
+        this.sp.rules = Array.isArray(d.rules) ? d.rules : [];
+        this.sp.certificates = Array.isArray(d.certificates) ? d.certificates : [];
+        this.sp.gateway_port = parseInt(d.gateway_port, 10) || 8443;
+      } catch (e) {
+        this.showToast('加载独立反代失败: ' + e.message, 'error');
+      }
+    },
+
+    spAccessModeLabel(mode) {
+      if (mode === 'lan_only') return '仅内网';
+      if (mode === 'public_direct') return '公网直放';
+      return '敲门直连';
+    },
+
+    newSpRule() {
+      this.spEditingRule = {
+        name: '',
+        listen_port: '',
+        domain: '',
+        ssl_enabled: true,
+        cert_id: '',
+        reject_direct_ip: true,
+        access_mode: 'knock_required',
+        target_protocol: 'http',
+        target_host: '',
+        target_port: '',
+        websocket: true,
+        client_max_body_size: '100m',
+        comment: '',
+        enabled: true,
+      };
+    },
+
+    editSpRule(index) {
+      const r = { ...this.sp.rules[index], _editIndex: index };
+      r.name = r.name || '';
+      r.listen_port = r.listen_port !== undefined ? r.listen_port : '';
+      r.domain = r.domain || '';
+      r.ssl_enabled = r.ssl_enabled !== false;
+      r.cert_id = r.cert_id || '';
+      r.reject_direct_ip = r.reject_direct_ip !== false;
+      r.access_mode = r.access_mode || 'knock_required';
+      r.target_protocol = r.target_protocol || 'http';
+      r.target_host = r.target_host || '';
+      r.target_port = r.target_port !== undefined ? r.target_port : '';
+      r.websocket = r.websocket !== false;
+      r.client_max_body_size = r.client_max_body_size || '100m';
+      r.comment = r.comment || '';
+      r.enabled = r.enabled !== false;
+      this.spEditingRule = r;
+    },
+
+    cancelSpEdit() {
+      this.spEditingRule = null;
+    },
+
+    spPortConflict(rule) {
+      if (!rule) return '';
+      const raw = rule.listen_port;
+      const s = String(raw === undefined || raw === null ? '' : raw).trim();
+      const port = /^\d+$/.test(s) ? parseInt(s, 10) : NaN;
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return '监听端口必须是 1-65535 的整数';
+      }
+      const spPort = parseInt(this.sp && this.sp.gateway_port, 10);
+      const gwPort = parseInt(this.gw && this.gw.gateway_port, 10);
+      const gatewayPort = spPort || gwPort || 8443;
+      if (port === 5443) return '监听端口不能是 5443（面板 HTTPS 端口）';
+      if (port === gatewayPort) return '监听端口不能是 ' + gatewayPort + '（认证网关端口）';
+      if (port === 8444) return '监听端口不能是 8444（认证服务内部端口）';
+
+      const ssl = rule.ssl_enabled !== false;
+      const dom = String(rule.domain || '').trim().toLowerCase().replace(/\.$/, '');
+      const rules = (this.sp && Array.isArray(this.sp.rules)) ? this.sp.rules : [];
+      const others = rules.filter((r, i) => {
+        if (!r || r.enabled === false) return false;
+        if (rule.id && r.id && r.id === rule.id) return false;
+        if (rule._editIndex !== undefined && i === rule._editIndex) return false;
+        return true;
+      });
+      const samePort = others.filter(r => Number(r.listen_port) === port);
+      if (samePort.length === 0) return '';
+      const mixed = samePort.find(r => (r.ssl_enabled !== false) !== ssl);
+      if (mixed) {
+        return '端口 ' + port + ' 已有' + ((mixed.ssl_enabled !== false) ? 'HTTPS' : 'HTTP')
+          + ' 规则，同一端口不能混用 HTTPS 与 HTTP';
+      }
+      if (!dom) return '端口 ' + port + ' 已有多条规则，每条都必须填写域名';
+      const dup = samePort.find(
+        r => String(r.domain || '').trim().toLowerCase().replace(/\.$/, '') === dom);
+      if (dup) return '端口 ' + port + ' 的域名与「' + (dup.name || dup.id || '已有规则') + '」重复';
+      const anyReject = samePort.some(r => r.reject_direct_ip === true)
+        || rule.reject_direct_ip === true;
+      if (anyReject) {
+        if (rule.reject_direct_ip === true
+            && samePort.some(r => !String(r.domain || '').trim())) {
+          return '端口 ' + port + ' 开启了禁 IP 直连，该端口所有规则都必须填写域名';
+        }
+      }
+      return '';
+    },
+
+    spRuleError(rule) {
+      if (!rule) return '';
+      if (!String(rule.name || '').trim()) return '请填写规则名称';
+      const dom = String(rule.domain || '').trim().toLowerCase().replace(/\.$/, '');
+      if (dom) {
+        if (dom.includes('://') || dom.includes('/') || dom.includes(':')) {
+          return '域名只填主机名，不要带协议、端口或路径';
+        }
+        if (dom.includes('*')) return '域名不能包含通配符 *';
+        if (dom.includes('_')) return '域名不能包含下划线';
+        if (dom === 'localhost' || dom.endsWith('.localhost')) return '域名不能是 localhost';
+        if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(dom)) {
+          return '域名格式不对，例如 emby.example.com';
+        }
+        const tld = dom.split('.').pop();
+        if (/^\d+$/.test(tld)) return '域名末段不能是纯数字';
+      }
+      if (rule.reject_direct_ip === true) {
+        if (rule.ssl_enabled === false) return '开启禁 IP 直连时必须启用 HTTPS';
+        if (!dom) return '开启禁 IP 直连时必须填写访问域名';
+      }
+      const host = String(rule.target_host || '').trim();
+      if (!host) return '请填写目标主机';
+      if (/\s/.test(host)) return '目标主机不能包含空格';
+      const tpRaw = String(rule.target_port === undefined || rule.target_port === null ? '' : rule.target_port).trim();
+      const tp = /^\d+$/.test(tpRaw) ? parseInt(tpRaw, 10) : NaN;
+      if (!Number.isInteger(tp) || tp < 1 || tp > 65535) {
+        return '目标端口必须是 1-65535 的整数';
+      }
+      const bm = String(rule.client_max_body_size || '').trim();
+      if (bm && !/^\d+[kKmMgG]?$/.test(bm)) {
+        return '请求体上限格式不对，例如 100m、512M、1G';
+      }
+      return '';
+    },
+
+    spRuleFormValid() {
+      const r = this.spEditingRule;
+      if (!r) return false;
+      if (this.spPortConflict(r)) return false;
+      if (this.spRuleError(r)) return false;
+      return true;
+    },
+
+    async saveSpRule() {
+      const editing = this.spEditingRule;
+      if (!editing || !this.spRuleFormValid()) {
+        this.showToast(this.spPortConflict(editing) || this.spRuleError(editing) || '请检查表单', 'error');
+        return;
+      }
+      if (!this.sp) {
+        this.sp = { rules: [], certificates: [], gateway_port: 8443, loading: false };
+      }
+      const rule = { ...editing };
+      const idx = rule._editIndex;
+      delete rule._editIndex;
+      delete rule.access_url;
+      rule.listen_port = parseInt(rule.listen_port, 10);
+      rule.target_port = parseInt(rule.target_port, 10);
+      rule.domain = String(rule.domain || '').trim().toLowerCase().replace(/\.$/, '');
+      rule.target_host = String(rule.target_host || '').trim();
+      rule.enabled = rule.enabled !== false;
+      rule.ssl_enabled = rule.ssl_enabled !== false;
+      rule.reject_direct_ip = rule.reject_direct_ip === true;
+      rule.websocket = rule.websocket !== false;
+      this.sp.loading = true;
+      try {
+        if (idx !== undefined && this.sp.rules[idx] && this.sp.rules[idx].id) {
+          const resp = await api.put('/api/standalone-proxy/rules/' + this.sp.rules[idx].id, rule);
+          const d = unwrap(resp) || {};
+          this.showToast(d.message || '独立反代规则已更新', 'success');
+        } else {
+          const resp = await api.post('/api/standalone-proxy/rules', rule);
+          const d = unwrap(resp) || {};
+          this.showToast(d.message || '独立反代规则已创建', 'success');
+        }
+        this.spEditingRule = null;
+        await this.loadStandaloneProxy();
+      } catch (e) {
+        this.showToast('保存失败: ' + e.message, 'error');
+      } finally {
+        this.sp.loading = false;
+      }
+    },
+
+    async deleteSpRule(rule) {
+      if (!rule || !rule.id) {
+        this.showToast('规则尚未保存', 'error');
+        return;
+      }
+      if (!confirm('确定删除独立反代规则「' + (rule.name || rule.id) + '」？')) return;
+      this.sp.loading = true;
+      try {
+        const resp = await api.delete('/api/standalone-proxy/rules/' + rule.id);
+        const d = unwrap(resp) || {};
+        this.showToast(d.message || '独立反代规则已删除', 'success');
+        await this.loadStandaloneProxy();
+      } catch (e) {
+        this.showToast('删除失败: ' + e.message, 'error');
+      } finally {
+        this.sp.loading = false;
+      }
+    },
+
+    async toggleSpRule(rule) {
+      if (!rule || !rule.id) return;
+      const next = rule.enabled === false;
+      this.sp.loading = true;
+      try {
+        const resp = await api.post(
+          '/api/standalone-proxy/rules/' + rule.id + '/toggle', { enabled: next });
+        const d = unwrap(resp) || {};
+        this.showToast(d.message || (next ? '独立反代规则已启用' : '独立反代规则已停用'), 'success');
+        await this.loadStandaloneProxy();
+      } catch (e) {
+        this.showToast('启停失败: ' + e.message, 'error');
+      } finally {
+        this.sp.loading = false;
+      }
+    },
+
   };
 }
 
