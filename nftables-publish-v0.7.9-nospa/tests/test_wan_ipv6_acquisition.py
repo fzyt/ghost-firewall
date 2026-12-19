@@ -151,18 +151,25 @@ EXPECTED_SPOOF = (
     "            $ULA_PREFIX6,\n"
     "            fe80::/10,\n"
     "            $WAN_PREFIX6\n"
-    '        } log prefix "[SPOOFED-IP6] " drop'
+    "        } limit rate 5/second burst 10 packets log prefix \"[SPOOFED-IP6] \"\n"
+    "        iifname $WAN_IF ip6 saddr {\n"
+    "            $ULA_PREFIX6,\n"
+    "            fe80::/10,\n"
+    "            $WAN_PREFIX6\n"
+    "        } drop"
 )
 EXPECTED_SYN_SETS = (
     "    # SYN 洪水防护按源地址分桶限流集合，超限只丢该攻击源\n"
     "    set syn_flood_rate4 {\n"
     "        type ipv4_addr;\n"
     "        flags dynamic,timeout;\n"
+    "        size 65535;\n"
     "        timeout 30s;\n"
     "    }\n"
     "    set syn_flood_rate6 {\n"
     "        type ipv6_addr;\n"
     "        flags dynamic,timeout;\n"
+    "        size 65535;\n"
     "        timeout 30s;\n"
     "    }"
 )
@@ -213,8 +220,10 @@ check("修复 3：input_wan ICMPv6 放行仅保留 4 类差错报文",
 _fwd_raw_start = _raw_tpl.index("    chain forward {")
 _fwd_raw = _raw_tpl[_fwd_raw_start:_raw_tpl.index("\n    }", _fwd_raw_start)]
 _fwd_guard = (
-    '        ip saddr @blacklist4 log prefix "[BLACKLIST4-FWD] " drop\n'
-    '        ip6 saddr @blacklist6 log prefix "[BLACKLIST6-FWD] " drop\n'
+    '        ip saddr @blacklist4 limit rate 5/second burst 10 packets log prefix "[BLACKLIST4-FWD] "\n'
+    '        ip saddr @blacklist4 drop\n'
+    '        ip6 saddr @blacklist6 limit rate 5/second burst 10 packets log prefix "[BLACKLIST6-FWD] "\n'
+    '        ip6 saddr @blacklist6 drop\n'
     '        ct state { established, related } accept\n'
     '        ct state invalid drop\n'
 )
@@ -244,7 +253,7 @@ for _mode in ("false", "true"):
           and _rules.count(EXPECTED_MLD) == 1
           and _rules.count(EXPECTED_546) == 1)
 
-    _idx_bl6 = _find_code_line(_lines, "ip6 saddr @blacklist6 log prefix")
+    _idx_bl6 = _find_code_line(_lines, 'log prefix "[BLACKLIST6] "')
     _idx_inv = _find_code_line(_lines, "ct state invalid drop")
     _idx_nd = _find_code_line(_lines, "ip6 hoplimit 255 icmpv6 type {")
     _idx_mld = _find_code_line(_lines, "ip6 hoplimit 1 icmpv6 type {")
@@ -252,12 +261,12 @@ for _mode in ("false", "true"):
         _lines,
         "ip6 saddr fe80::/10 udp dport 546 limit rate 15/minute burst 10 packets accept")
     _idx_wan_drop = _find_code_line(
-        _lines, 'log prefix "[WAN-SPOOFED-IP6] " drop')
+        _lines, "iifname $WAN_IF ip6 saddr fe80::/10 drop")
     _idx_spoof = _find_code_line(
-        _lines, 'log prefix "[SPOOFED-IP6] " drop')
+        _lines, 'log prefix "[SPOOFED-IP6] "')
     _idx_jump = _find_code_line(_lines, "iifname $WAN_IF jump input_wan")
     _idx_546d = _find_code_line(
-        _lines, 'log prefix "[WAN-DHCPv6-546-DROP] " level info drop')
+        _lines, "iifname $WAN_IF udp dport 546 drop")
     _idx_v6drop = (_find_code_line(_lines, "meta nfproto ipv6 drop",
                                   _wan[0], _wan[1] + 1)
                    if _wan is not None else -1)

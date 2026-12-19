@@ -32,26 +32,37 @@ MLD_BLOCK = r"""        iifname $WAN_IF ip6 saddr fe80::/10 ip6 hoplimit 1 icmpv
         } limit rate 10/second burst 20 packets accept"""
 UDP546_ACCEPT = ("        iifname $WAN_IF ip6 saddr fe80::/10 udp dport 546 "
                  "limit rate 15/minute burst 10 packets accept")
-WAN_SPOOF_DROP = ('        iifname $WAN_IF ip6 saddr fe80::/10 '
-                  'log prefix "[WAN-SPOOFED-IP6] " drop')
-WAN_546_DROP = ('        iifname $WAN_IF udp dport 546 '
-                'log prefix "[WAN-DHCPv6-546-DROP] " level info drop')
+WAN_SPOOF_LOG = ('        iifname $WAN_IF ip6 saddr fe80::/10 '
+                 'limit rate 5/second burst 10 packets '
+                 'log prefix "[WAN-SPOOFED-IP6] "')
+WAN_SPOOF_DROP = '        iifname $WAN_IF ip6 saddr fe80::/10 drop'
+WAN_546_LOG = ('        iifname $WAN_IF udp dport 546 '
+               'limit rate 5/second burst 10 packets '
+               'log prefix "[WAN-DHCPv6-546-DROP] " level info')
+WAN_546_DROP = '        iifname $WAN_IF udp dport 546 drop'
 SPOOF_BLOCK = r"""        iifname $WAN_IF ip6 saddr {
             $ULA_PREFIX6,
             fe80::/10,
             $WAN_PREFIX6
-        } log prefix "[SPOOFED-IP6] " drop"""
+        } limit rate 5/second burst 10 packets log prefix "[SPOOFED-IP6] "
+        iifname $WAN_IF ip6 saddr {
+            $ULA_PREFIX6,
+            fe80::/10,
+            $WAN_PREFIX6
+        } drop"""
 LAN_PU_BLOCK = r"""        iifname $LAN_IF ip6 saddr $WAN_PREFIX6 \
             log prefix "[LAN-PU-IP6] " drop"""
 SYN_SETS_BLOCK = r"""    # SYN 洪水防护按源地址分桶限流集合，超限只丢该攻击源
     set syn_flood_rate4 {
         type ipv4_addr;
         flags dynamic,timeout;
+        size 65535;
         timeout 30s;
     }
     set syn_flood_rate6 {
         type ipv6_addr;
         flags dynamic,timeout;
+        size 65535;
         timeout 30s;
     }"""
 SYN_JUMP = ("        iifname $WAN_IF tcp flags & (fin | syn | rst | ack) "
@@ -83,10 +94,14 @@ ICMPV6_OLD = r"""        icmpv6 type {
             nd-router-solicit,
             nd-router-advert
         } iifname $WAN_IF limit rate 10/second burst 20 packets log prefix "[ICMPV6-SCAN-ACCEPT] " accept"""
-SPOOF_CTX = ('        } log prefix "[SPOOFED-IP6] " drop\n\n'
+SPOOF_CTX = ('        } drop\n\n'
              '        #接口分发')
-FWD_CTX = ('        ip saddr @blacklist4 log prefix "[BLACKLIST4-FWD] " drop\n'
-           '        ip6 saddr @blacklist6 log prefix "[BLACKLIST6-FWD] " drop\n'
+FWD_CTX = ('        ip saddr @blacklist4 limit rate 5/second burst 10 packets '
+           'log prefix "[BLACKLIST4-FWD] "\n'
+           '        ip saddr @blacklist4 drop\n'
+           '        ip6 saddr @blacklist6 limit rate 5/second burst 10 packets '
+           'log prefix "[BLACKLIST6-FWD] "\n'
+           '        ip6 saddr @blacklist6 drop\n'
            '        ct state { established, related } accept\n'
            '        ct state invalid drop\n')
 FWD_ACCEPT_INVALID = ('        ct state { established, related } accept\n'
@@ -115,27 +130,33 @@ MUTATIONS = [
             '        iifname $WAN_IF udp dport 546 '
             'limit rate 15/minute burst 10 packets accept')]),
     ('M9 UDP 546 放行挪到 [WAN-SPOOFED-IP6] 丢弃规则之后',
-     TPL, [(UDP546_ACCEPT + '\n' + WAN_SPOOF_DROP,
-            WAN_SPOOF_DROP + '\n' + UDP546_ACCEPT)]),
+     TPL, [(UDP546_ACCEPT + '\n' + WAN_SPOOF_LOG + '\n' + WAN_SPOOF_DROP,
+            WAN_SPOOF_LOG + '\n' + WAN_SPOOF_DROP + '\n' + UDP546_ACCEPT)]),
     ('M10 [WAN-SPOOFED-IP6] 从 drop 放宽为 accept',
      TPL, [(WAN_SPOOF_DROP,
             WAN_SPOOF_DROP[:-len('drop')] + 'accept')]),
     ('M11 删除 input_wan 的公网源 UDP 546 丢弃规则',
      TPL, [(WAN_546_DROP, '')]),
     ('M12 把重复的 fe80 -> UDP 546 放行规则加回 input_wan',
-     TPL, [(WAN_546_DROP, UDP546_ACCEPT + '\n' + WAN_546_DROP)]),
+     TPL, [(WAN_546_LOG + '\n' + WAN_546_DROP,
+            UDP546_ACCEPT + '\n' + WAN_546_LOG + '\n' + WAN_546_DROP)]),
 
     # ── 修复 1：LAN-PU-IP6 与 SPOOFED-IP6 ────────────────────────
     ('M13 把 [LAN-PU-IP6] 误杀规则重新加回 chain input',
      TPL, [(SPOOF_CTX,
-            '        } log prefix "[SPOOFED-IP6] " drop\n\n'
+            '        } drop\n\n'
             + LAN_PU_BLOCK + '\n\n        #接口分发')]),
     ('M14 [SPOOFED-IP6] 删除 $WAN_PREFIX6（外网伪造 WAN 前缀不再被拦）',
      TPL, [(SPOOF_BLOCK,
             '        iifname $WAN_IF ip6 saddr {\n'
             '            $ULA_PREFIX6,\n'
             '            fe80::/10\n'
-            '        } log prefix "[SPOOFED-IP6] " drop')]),
+            '        } limit rate 5/second burst 10 packets '
+            'log prefix "[SPOOFED-IP6] "\n'
+            '        iifname $WAN_IF ip6 saddr {\n'
+            '            $ULA_PREFIX6,\n'
+            '            fe80::/10\n'
+            '        } drop')]),
 
     # ── 修复 2：syn_flood 仅 WAN 且按源分桶 ──────────────────────
     ('M15 SYN 洪水跳转恢复为全局（去掉 iifname $WAN_IF 限定）',
