@@ -39,12 +39,13 @@ Ghost Firewall（原内部代号 **nftables-web-v2**）是部署在 OpenWrt 路�
 | 模块 | 说明 |
 |------|------|
 | **认证网关** | 单端口汇聚所有服务，按路径前缀区分，公网访问需认证；支持禁止 IP / 未知域名直连（`default_server` + `ssl_reject_handshake on` + `server_tokens off` + `return 444`），TLS 握手期直接断开不下发证书，可绑定网关主域名并与子域名 `host` 分发共存 |
-| **端口敲门与 SPA** | 自定义 4 端口敲门序列，支持 **TCP / UDP 协议自选**（TCP 仅匹配纯 SYN），敲对才把来源 IP 加进白名单；新增 **fwknop 2.6.11 原生兼容 SPA 单包授权**：AES-256-CBC + HMAC-SHA256、逐源限速、`/tmp` 持久化防重放、三档源 IP 校验（`source_only` / `strict_match` 双向绑定防 MITM 截包 / `packet_ip`）与停机隐身（屏蔽发往 WAN 的端口不可达 ICMP） |
+| **端口敲门与 SPA** | 三种互斥模式：固定 4 端口、TOTP 全动态 4 端口、iOS PortKnock（DrayTek TOTP，标准 RFC 6238，2 个前置固定端口 + 2 个动态端口，4 步 TCP 纯 SYN），支持 **TCP / UDP 协议自选**（TCP 仅匹配纯 SYN），敲对才把来源 IP 加进白名单；TOTP 支持离线 `otpauth://` 二维码与 Python 客户端脚本；**SPA 单包授权**与 **fwknop 2.6.11 原生兼容**：AES-256-CBC + HMAC-SHA256、逐源限速、`/tmp` 持久化防重放、三档源 IP 校验（`source_only` / `strict_match` 双向绑定防 MITM 截包 / `packet_ip`）与停机隐身（屏蔽发往 WAN 的端口不可达 ICMP），支持导出官方格式 `.fwknoprc`（顶部空 `[default]` 全局节 + `[ghost-firewall]` 具名节、`SPA_SERVER_PROTO udp`） |
 | **WireGuard VPN** | 极简 WireGuard 管理：一键初始化与新增 / 删改设备，纯 Python 离线 SVG 二维码零外链；支持 `direct` 直放与 `knock_required` 敲门 / SPA 双重隐身两种模式，`direct` 模式支持停机隐身；支持面板访问授权；`setup.sh` / `setup-linux.sh` 内置 WireGuard 依赖且开机自动拉起接口 |
 | **通知渠道** | 敲门成功与 SPA 授权支持 **SMTP 邮件 + Webhook** 独立开关；Webhook 支持钉钉 / 飞书 / 企微 / Bark / 通用 JSON，并可推送 **DDNS 更新通知**（可选隐藏公网 IP） |
 | **多平台支持** | OpenWrt 24.10（opkg）/ 25.x（apk），以及 **Debian / Ubuntu 云主机模式**：独立 `table inet ghost_fw` 不清 Docker 等宿主机规则，面板仅绑定 `127.0.0.1:5443` 经 SSH 隧道访问，安装时可选择放行 SSH 端口 |
 | **端口转发** | TCP / UDP 转发，IPv4 / IPv6 双栈 |
-| **反代管理** | Nginx 反向代理，SSL 证书（手动上传 + ACME 自动申请），多 DNS 服务商；路径改写**新建时自动探测上游**，不用手填 |
+| **反代管理** | Nginx 反向代理，SSL 证书（手动上传 + ACME 自动申请），多 DNS 服务商；路径改写**新建时自动探测上游**，不用手填；独立反向代理（免认证网关登录）支持 `lan_only` / `knock_required` / `public_direct` 三种访问模式 |
+| **WAN IPv6 与入站加固** | 修复 WAN 口 IPv6 地址与前缀获取：精准放行链路本地 RA / NS / MLD / DHCPv6 必需控制报文、收紧公网 ICMPv6 差错类型；`syn_flood` 仅 WAN 口跳转并按源地址分桶；forward 链丢弃 `ct state invalid`；移除按 WAN 前缀误杀 LAN 主机的规则 |
 | **DDNS** | 通用 DDNS + 阿里云 DDNS，多 DNS 服务商，支持 IPv6 来源地址选择 |
 | **访问控制** | LAN 模式 / 信任 IP 模式 |
 | **名单管理** | IP 黑白名单 |
@@ -228,9 +229,12 @@ bash tests/run-e2e.sh portal    # 认证门户全链路
   with `ssl_reject_handshake on`, `server_tokens off` and `return 444` to reject direct-IP / unknown-SNI
   connections during the TLS handshake without sending a certificate; supports binding a dedicated gateway
   domain and coexists with subdomain `host` routing.
-- **Features** — firewall rules; port knocking with selectable TCP/UDP protocol and fwknop 2.6.11
-  compatible SPA (AES-256-CBC + HMAC-SHA256, per-source rate limiting, persistent replay protection,
-  three source-IP modes including strict binding against MITM preemption, and stealth output rules);
+- **Features** — firewall rules; port knocking with selectable TCP/UDP protocol, TOTP dynamic
+  4-port mode (RFC 6238, including iOS PortKnock DrayTek TOTP 4-step TCP SYN compatibility) and
+  fwknop 2.6.11 compatible SPA (AES-256-CBC + HMAC-SHA256, per-source rate limiting, persistent
+  replay protection, three source-IP modes including strict binding against MITM preemption, and
+  stealth output rules; official `.fwknoprc` export with an empty `[default]` section and a named
+  `[ghost-firewall]` stanza); standalone reverse proxy (`lan_only` / `knock_required` / `public_direct`);
   notifications via independent SMTP email and Webhook channels (DingTalk, Feishu, WeCom, Bark, generic
   JSON, including optional DDNS update notifications with optional IP redaction); port forwarding, DDNS,
   DNS settings (upstream resolvers, local domain records, DHCP-provided DNS and LAN DNS anti-bypass),
@@ -238,6 +242,9 @@ bash tests/run-e2e.sh portal    # 认证门户全链路
   and export.
   Reverse-proxy path rewriting is **auto-detected when a rule is created** — no manual
   prefix or toggle to fill in.
+- **WAN IPv6 and inbound hardening** — precise link-local RA / NS / MLD / DHCPv6 control-message
+  allowance for WAN IPv6 address and prefix acquisition, tightened public ICMPv6 error types,
+  WAN-only per-source `syn_flood` rate limiting, and `ct state invalid` drop in the forward chain.
 - **WireGuard VPN** — minimal WireGuard management: one-click initialization and device
   add/edit/delete, pure-Python offline SVG QR codes with no external links, two modes
   (`direct` and `knock_required` via knock/SPA dual stealth), outage stealth in `direct`
