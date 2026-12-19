@@ -519,7 +519,9 @@ def _validate_source_ip(source_ip):
         addr = ipaddress.ip_address(ip)
     except ValueError:
         raise SpaError('来源 IP 非法: %r' % source_ip)
-    if addr.is_unspecified or addr.is_multicast:
+    if (addr.is_unspecified or addr.is_multicast or addr.is_link_local
+            or addr.is_reserved
+            or getattr(addr, 'ipv4_mapped', None) is not None):
         raise SpaError('来源 IP 不是可放行单播地址: %r' % ip)
     return ip
 
@@ -560,16 +562,22 @@ def resolve_allowed_ip(source_ip, access_ip, use_source_ip=None,
             caddr = ipaddress.ip_address(cand)
         except ValueError:
             raise SpaError('包内 IP 非法: %r' % cand)
-        if (caddr.is_unspecified or caddr.is_multicast
-                or caddr.is_link_local or caddr.is_reserved):
+        if getattr(caddr, 'ipv4_mapped', None) is not None:
+            raise SpaError('包内 IP 不允许 IPv4-mapped IPv6: %r' % cand)
+        if (caddr.is_unspecified or caddr.is_loopback
+                or caddr.is_multicast or caddr.is_link_local
+                or caddr.is_reserved):
             raise SpaError('包内 IP 属于禁止放行地址: %r' % cand)
         src = _validate_source_ip(source_ip)
         try:
             saddr = ipaddress.ip_address(src)
         except ValueError:
             raise SpaError('来源 IP 非法: %r' % source_ip)
+        if getattr(saddr, 'ipv4_mapped', None) is not None:
+            raise SpaError('来源 IP 不允许 IPv4-mapped IPv6: %r' % src)
         if (saddr.is_link_local or saddr.is_reserved
-                or saddr.is_unspecified or saddr.is_multicast):
+                or saddr.is_unspecified or saddr.is_multicast
+                or saddr.is_loopback):
             raise SpaError('来源 IP 属于禁止放行地址: %r' % src)
         if saddr != caddr:
             raise SpaError('strict_match 包内 IP 与真实源 IP 不一致')
@@ -583,6 +591,8 @@ def resolve_allowed_ip(source_ip, access_ip, use_source_ip=None,
                 addr = ipaddress.ip_address(cand)
             except ValueError:
                 raise SpaError('包内 IP 非法: %r' % cand)
+            if getattr(addr, 'ipv4_mapped', None) is not None:
+                raise SpaError('包内 IP 不允许 IPv4-mapped IPv6: %r' % cand)
             if (addr.is_unspecified or addr.is_loopback or addr.is_multicast
                     or addr.is_link_local or addr.is_reserved):
                 raise SpaError('包内 IP 属于禁止放行地址: %r' % cand)
@@ -614,8 +624,9 @@ def _check_key(name, value, min_bytes):
     return value.strip()
 
 
-# 密钥文件内容缓存：绝对路径 -> {'sig': (mtime_ns, size), 'keys': {...}}。
-# 每包只 stat 一次；文件没变不重新读盘。解析失败时保留上次有效快照。
+# 密钥文件内容缓存：绝对路径 -> {'sig': (...), 'keys': {...}}。
+# 每包只 stat 一次；签名包含 ctime/ino/mode，chmod 等元数据变化也会失效。
+# 解析失败时保留上次有效快照；文件被删除时同步 pop 缓存防旧密钥复活。
 _KEY_CACHE = {}
 _KEY_CACHE_LOCK = threading.Lock()
 
@@ -680,17 +691,20 @@ def _warn_key_failure(detail):
 
 
 def load_spa_keys(path=None):
-    """读密钥文件（按 mtime_ns/size 缓存）。
+    """读密钥文件（按 mtime_ns/ctime_ns/size/ino/mode 缓存）。
 
-    文件不存在返回空 dict；解析失败时记录告警并保留上次有效内存快照，
-    不静默把内存里的密钥清空。
+    文件不存在时清掉该路径内存缓存并返回空 dict；解析失败时记录告警并
+    保留上次有效内存快照，不静默把内存里的密钥清空。
     """
     path = path or SPA_SECRET_PATH
     abs_path = os.path.abspath(path)
     try:
         st = os.stat(path)
-        sig = (st.st_mtime_ns, st.st_size)
+        sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino,
+               st.st_mode)
     except OSError:
+        with _KEY_CACHE_LOCK:
+            _KEY_CACHE.pop(abs_path, None)
         return {}
     with _KEY_CACHE_LOCK:
         ent = _KEY_CACHE.get(abs_path)
@@ -699,7 +713,8 @@ def load_spa_keys(path=None):
     try:
         with open(path, 'r', encoding='utf-8') as f:
             fst = os.fstat(f.fileno())
-            sig = (fst.st_mtime_ns, fst.st_size)
+            sig = (fst.st_mtime_ns, fst.st_ctime_ns, fst.st_size,
+                   fst.st_ino, fst.st_mode)
             data = json.load(f)
     except (OSError, ValueError) as e:
         _warn_key_failure(e)
@@ -1179,8 +1194,10 @@ class SpaWatcher:
             with self._lock:
                 self._keys_cache = None
                 self._keys_stat = None
+            clear_spa_key_cache(self._secret_path)
             return {}
-        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino,
+               st.st_mode)
         with self._lock:
             if self._keys_cache is not None and self._keys_stat == sig:
                 return dict(self._keys_cache)

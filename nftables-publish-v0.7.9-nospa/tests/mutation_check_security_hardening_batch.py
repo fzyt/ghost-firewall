@@ -68,6 +68,7 @@ MUTATIONS = [
        "            with self._lock:\n"
        "                self._keys_cache = None\n"
        "                self._keys_stat = None\n"
+       "            clear_spa_key_cache(self._secret_path)\n"
        "            return {}",
        "        try:\n"
        "            st = os.stat(self._secret_path)\n"

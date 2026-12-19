@@ -740,11 +740,20 @@ check("source_only：无视包内 1.2.3.4，按真实源 IP 203.0.113.9 放行",
 _nft_sm = FakeNft()
 _w_sm = _watcher({"source_ip_mode": "strict_match"}, nft=_nft_sm)
 _pk_sm_eq = spa_fwknop.build_spa_packet(
-    KEYS["key_b64"], KEYS["hmac_key_b64"], access="127.0.0.1,tcp/8443")
-_r_sm_eq = _w_sm.handle_packet(_pk_sm_eq.encode("ascii"), "127.0.0.1")
-check("strict_match：包内 IP 与真实源 IP 相同（127.0.0.1）放行",
-      _r_sm_eq.get("ok") is True and _r_sm_eq.get("ip") == "127.0.0.1",
+    KEYS["key_b64"], KEYS["hmac_key_b64"], access="203.0.113.9,tcp/8443")
+_r_sm_eq = _w_sm.handle_packet(_pk_sm_eq.encode("ascii"), "203.0.113.9")
+check("strict_match：包内 IP 与真实源 IP 相同（公网 203.0.113.9）放行",
+      _r_sm_eq.get("ok") is True and _r_sm_eq.get("ip") == "203.0.113.9",
       str(_r_sm_eq)[:120])
+
+_nft_sml = FakeNft()
+_w_sml = _watcher({"source_ip_mode": "strict_match"}, nft=_nft_sml)
+_pk_sm_loop = spa_fwknop.build_spa_packet(
+    KEYS["key_b64"], KEYS["hmac_key_b64"], access="127.0.0.1,tcp/8443")
+_r_sm_loop = _w_sml.handle_packet(_pk_sm_loop.encode("ascii"), "127.0.0.1")
+check("strict_match：拒绝回环地址 127.0.0.1（与 packet_ip 对齐）",
+      _r_sm_loop.get("ok") is False and not _nft_sml.calls,
+      str(_r_sm_loop.get("reason"))[:80])
 
 _nft_sm2 = FakeNft()
 _w_sm2 = _watcher({"source_ip_mode": "strict_match"}, nft=_nft_sm2)
@@ -1702,11 +1711,12 @@ check("离线真实向量：source_only 按真实源 IP 放行",
 _vstrict = spa_fwknop.decode_spa_packet(
     _FWK_VEC_STRICT, _FWK_KEYS["key_b64"], _FWK_KEYS["hmac_key_b64"],
     now=_FWK_TS)
-check("离线真实向量：strict 包 access_ip=127.0.0.1 且与源 IP 相等放行",
-      _vstrict["access_ip"] == "127.0.0.1"
-      and spa_fwknop.resolve_allowed_ip(
-          "127.0.0.1", _vstrict["access_ip"],
-          source_ip_mode="strict_match") == "127.0.0.1")
+check("离线真实向量：strict 包可解且 access_ip=127.0.0.1",
+      _vstrict["access_ip"] == "127.0.0.1")
+_must_reject(
+    "离线真实向量：strict_match 拒绝回环 127.0.0.1（即使源相同）",
+    lambda: spa_fwknop.resolve_allowed_ip(
+        "127.0.0.1", _vstrict["access_ip"], source_ip_mode="strict_match"))
 _must_reject(
     "离线真实向量：strict_match 拒绝包内 127.0.0.1 与真实源 203.0.113.9 不等",
     lambda: spa_fwknop.resolve_allowed_ip(
@@ -1888,12 +1898,11 @@ else:
                 capture_output=True, text=True, timeout=20, env=_fwk_env)
             _got2 = _wait_until(lambda: bool(_res2), 5.0)
             _wl2.stop()
-            check("真实 fwknop 测试 2：strict_match 包内 127.0.0.1 与源相等放行",
+            check("真实 fwknop 测试 2：strict_match 拒绝回环 127.0.0.1",
                   _p2.returncode == 0 and _got2
-                  and _res2[0].get("ok") is True
-                  and _res2[0].get("ip") == "127.0.0.1"
-                  and _nft2l.calls
-                  and "127.0.0.1" in _nft2l.calls[0],
+                  and _res2[0].get("ok") is False
+                  and "禁止放行地址" in (_res2[0].get("reason") or "")
+                  and not _nft2l.calls,
                   "rc=%s res=%s stderr=%s" % (
                       _p2.returncode, _res2[:1],
                       (_p2.stderr or "").strip()[:120]))

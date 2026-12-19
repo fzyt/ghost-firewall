@@ -1553,19 +1553,29 @@ else:
             return res
 
         sw.handle_packet = _wrapped_sh
-        mismatch_ip = "203.0.113.250" if embedded_ip != "203.0.113.250" else "198.51.100.7"
-        res_bad = sw.handle_packet(cap_packet, mismatch_ip)
-        res_ok = sw.handle_packet(cap_packet, embedded_ip)
+        calls_before = len(StrictNft.calls)
+        res_loop = sw.handle_packet(cap_packet, "127.0.0.1")
+        calls_after_loop = len(StrictNft.calls)
+        pk_pub = spa_fwknop.build_spa_packet(
+            keys_loaded["key_b64"], keys_loaded["hmac_key_b64"],
+            access="203.0.113.9,tcp/8443")
+        res_bad = sw.handle_packet(pk_pub.encode("ascii"), "203.0.113.10")
+        res_ok = sw.handle_packet(pk_pub.encode("ascii"), "203.0.113.9")
         call_text = " ".join(" ".join(x) for x in StrictNft.calls)
+        check("SpaWatcher strict_match 真实官方回环包被禁止放行地址拒绝",
+              res_loop.get("ok") is False
+              and "禁止放行地址" in (res_loop.get("reason") or "")
+              and calls_after_loop == calls_before,
+              repr(res_loop))
         check("SpaWatcher strict_match 拒绝源 IP 不等于包内 IP",
               res_bad.get("ok") is False
               and "strict_match" in (res_bad.get("reason") or ""),
               repr(res_bad))
-        check("SpaWatcher strict_match 真实官方包验签通过并写 allowed4",
+        check("SpaWatcher strict_match 公网同源包验签通过并写 allowed4",
               res_ok.get("ok") is True
-              and res_ok.get("ip") == embedded_ip
+              and res_ok.get("ip") == "203.0.113.9"
               and res_ok.get("set") == "allowed4"
-              and "allowed4" in call_text and embedded_ip in call_text,
+              and "allowed4" in call_text and "203.0.113.9" in call_text,
               "res=%r calls=%s" % (res_ok, str(StrictNft.calls[:1])[:160]))
     else:
         skip("strict_match 抓包验签与 SpaWatcher 放行", "未抓到官方数据包")

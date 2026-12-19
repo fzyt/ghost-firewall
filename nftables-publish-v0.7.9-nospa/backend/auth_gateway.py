@@ -1586,7 +1586,7 @@ def is_lan_source(cfg) -> bool:
 
 def device_id_from_request() -> str:
     did = request.cookies.get(COOKIE_DEVICE, "")
-    if did and 8 <= len(did) <= 64 and all(
+    if did and did.isascii() and 8 <= len(did) <= 64 and all(
             c.isalnum() or c in "-_" for c in did):
         return did
     return secrets.token_urlsafe(16)
@@ -1603,7 +1603,8 @@ def _sanitized_device_cookie() -> str:
 def fingerprint() -> str:
     fp = (request.headers.get(HEADER_FINGERPRINT) or "").strip()
     # 指纹由前端 JS 算出后传上来，这里只做长度/字符集收敛，不解释其语义
-    return fp[:64] if fp and all(c.isalnum() or c in "-_" for c in fp) else ""
+    return (fp[:64] if fp and fp.isascii()
+            and all(c.isalnum() or c in "-_" for c in fp) else "")
 
 
 # ══════════════════════════════════════════════════════════════════════
