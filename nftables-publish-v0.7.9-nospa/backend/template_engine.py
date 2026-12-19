@@ -56,18 +56,22 @@ _KNOCK_TCP_PREFIX = 'tcp flags & (fin|syn|rst|ack) == syn tcp dport '
 _SPA_RATE_SETS_BLOCK = """    set spa_rate4 {
         type ipv4_addr;
         flags dynamic,timeout;
-        timeout 2m;
+        size 65535;
+        timeout 60s;
     }
     set spa_rate6 {
         type ipv6_addr;
         flags dynamic,timeout;
-        timeout 2m;
+        size 65535;
+        timeout 60s;
     }"""
 _SPA_RULE_V4_FMT = ('        meta nfproto ipv4 udp dport %d '
                     'add @spa_rate4 { ip saddr limit rate 5/minute burst 5 packets } '
+                    'limit rate 30/second burst 60 packets '
                     'accept comment "spa-fwknop-v4"')
 _SPA_RULE_V6_FMT = ('        meta nfproto ipv6 udp dport %d '
                     'add @spa_rate6 { ip6 saddr limit rate 5/minute burst 5 packets } '
+                    'limit rate 30/second burst 60 packets '
                     'accept comment "spa-fwknop-v6"')
 # 停机隐身：watcher 停止或崩溃后，nft accept 仍会把包送进本机协议栈，
 # UDP 62201 无监听 socket 时内核会回 ICMP Port Unreachable。该链只丢弃

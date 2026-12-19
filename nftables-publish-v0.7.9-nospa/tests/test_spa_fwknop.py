@@ -959,9 +959,11 @@ for plat in ("openwrt", "linux_server"):
     _hit6 = [i for i, l in enumerate(_lines) if 'comment "spa-fwknop-v6"' in l]
     _rule4 = ('meta nfproto ipv4 udp dport 62201 add @spa_rate4 '
               '{ ip saddr limit rate 5/minute burst 5 packets } '
+              'limit rate 30/second burst 60 packets '
               'accept comment "spa-fwknop-v4"')
     _rule6 = ('meta nfproto ipv6 udp dport 62201 add @spa_rate6 '
               '{ ip6 saddr limit rate 5/minute burst 5 packets } '
+              'limit rate 30/second burst 60 packets '
               'accept comment "spa-fwknop-v6"')
     check("%s spa_enabled=True 时注入按源分桶的 v4/v6 放行规则" % plat,
           len(_hit4) == 1 and len(_hit6) == 1
@@ -972,13 +974,17 @@ for plat in ("openwrt", "linux_server"):
     check("%s 不再使用全局单桶限速规则" % plat,
           "udp dport 62201 limit rate 5/second burst 10 packets" not in _on)
     _set4_ok = bool(re.search(
-        r"set spa_rate4 \{\s*type ipv4_addr;\s*flags dynamic,timeout;\s*timeout 2m;\s*\}",
+        r"set spa_rate4 \{\s*type ipv4_addr;\s*flags dynamic,timeout;\s*size 65535;\s*timeout 60s;\s*\}",
         _on))
     _set6_ok = bool(re.search(
-        r"set spa_rate6 \{\s*type ipv6_addr;\s*flags dynamic,timeout;\s*timeout 2m;\s*\}",
+        r"set spa_rate6 \{\s*type ipv6_addr;\s*flags dynamic,timeout;\s*size 65535;\s*timeout 60s;\s*\}",
         _on))
-    check("%s 注入逐源动态限速集合 spa_rate4/spa_rate6" % plat,
+    check("%s 注入逐源动态限速集合 spa_rate4/spa_rate6（size 65535 / timeout 60s）" % plat,
           _set4_ok and _set6_ok)
+    check("%s SPA 规则逐源限速在前、全局总上限在后" % plat,
+          len(_hit4) == 1 and len(_hit6) == 1
+          and _lines[_hit4[0]].find('@spa_rate4') < _lines[_hit4[0]].find('limit rate 30/second burst 60 packets')
+          and _lines[_hit6[0]].find('@spa_rate6') < _lines[_hit6[0]].find('limit rate 30/second burst 60 packets'))
     _stealth = _chain_block(_lines, "output_spa_stealth")
     _stealth_text = ("\n".join(_lines[_stealth[0]:_stealth[1] + 1])
                      if _stealth else "")

@@ -1592,6 +1592,14 @@ def device_id_from_request() -> str:
     return secrets.token_urlsafe(16)
 
 
+def _sanitized_device_cookie() -> str:
+    did = request.cookies.get(COOKIE_DEVICE, "")
+    if (did.isascii() and 8 <= len(did) <= 64
+            and all(c.isalnum() or c in "-_" for c in did)):
+        return did
+    return ""
+
+
 def fingerprint() -> str:
     fp = (request.headers.get(HEADER_FINGERPRINT) or "").strip()
     # 指纹由前端 JS 算出后传上来，这里只做长度/字符集收敛，不解释其语义
@@ -2058,7 +2066,7 @@ def _verify_or_deny():
             audit("lan_bypass_granted")
             return Response(status=200, headers={
                 "X-Auth-User": "lan",
-                "X-Auth-Device": request.cookies.get(COOKIE_DEVICE, ""),
+                "X-Auth-Device": _sanitized_device_cookie(),
                 "X-Auth-Via": "lan-bypass",
             })
 

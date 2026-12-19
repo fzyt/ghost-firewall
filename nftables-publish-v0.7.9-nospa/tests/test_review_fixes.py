@@ -742,7 +742,7 @@ sec('额外确认项  黑名单必须早于 established 与 LAN IPv6 放行')
 app = fresh()
 r = app.build_rules(app.load_config())
 lines = r.split('\n')
-bl = [i for i, l in enumerate(lines) if '@blacklist4 log' in l][0]
+bl = [i for i, l in enumerate(lines) if 'ip saddr @blacklist4 drop' in l][0]
 est = [i for i, l in enumerate(lines) if 'ct state { established, related } accept;' in l][0]
 ula = [i for i, l in enumerate(lines) if 'ULA_PREFIX6 accept' in l][0]
 fe80 = [i for i, l in enumerate(lines) if 'fe80::/10 accept' in l][0]
@@ -775,18 +775,26 @@ def chain_body(text, name):
 
 app = fresh()
 fwd = chain_body(app.build_rules(app.load_config()), 'forward')
-f_bl4 = next((i for i, l in enumerate(fwd) if '@blacklist4' in l), -1)
-f_bl6 = next((i for i, l in enumerate(fwd) if '@blacklist6' in l), -1)
+f_bl4_log = next((i for i, l in enumerate(fwd)
+                 if '@blacklist4' in l and 'log prefix' in l), -1)
+f_bl4_drop = next((i for i, l in enumerate(fwd)
+                  if '@blacklist4' in l and l.rstrip().endswith('drop')), -1)
+f_bl6_log = next((i for i, l in enumerate(fwd)
+                 if '@blacklist6' in l and 'log prefix' in l), -1)
+f_bl6_drop = next((i for i, l in enumerate(fwd)
+                  if '@blacklist6' in l and l.rstrip().endswith('drop')), -1)
 f_est = next((i for i, l in enumerate(fwd) if 'ct state { established, related }' in l), -1)
-check('forward 链里有 IPv4 黑名单 drop', f_bl4 != -1)
-check('forward 链里有 IPv6 黑名单 drop', f_bl6 != -1)
+check('forward 链里有 IPv4 黑名单 drop', f_bl4_drop != -1)
+check('forward 链里有 IPv6 黑名单 drop', f_bl6_drop != -1)
 check('forward 链的黑名单早于 established accept（对已建立连接生效）',
-      f_bl4 < f_est and f_bl6 < f_est, f'黑名单 {f_bl4}/{f_bl6} / established {f_est}')
-check('forward 链的黑名单排在链体第一、二位（policy drop 之后立刻）',
-      f_bl4 == 1 and f_bl6 == 2, f'实际 {f_bl4} / {f_bl6}')
+      f_bl4_drop < f_est and f_bl6_drop < f_est,
+      f'黑名单 {f_bl4_drop}/{f_bl6_drop} / established {f_est}')
+check('forward 链的黑名单排在链体最前（policy drop 之后立刻，log+drop 成对）',
+      f_bl4_log == 1 and f_bl4_drop == 2 and f_bl6_log == 3 and f_bl6_drop == 4,
+      f'实际 {f_bl4_log}/{f_bl4_drop} / {f_bl6_log}/{f_bl6_drop}')
 check('forward 链的黑名单用独立日志前缀（能与 input 链的区分开）',
-      '[BLACKLIST4-FWD]' in (fwd[f_bl4] if f_bl4 >= 0 else '')
-      and '[BLACKLIST6-FWD]' in (fwd[f_bl6] if f_bl6 >= 0 else ''))
+      '[BLACKLIST4-FWD]' in (fwd[f_bl4_log] if f_bl4_log >= 0 else '')
+      and '[BLACKLIST6-FWD]' in (fwd[f_bl6_log] if f_bl6_log >= 0 else ''))
 
 # ─────────────────────────────────────────────────────────────
 sec('FUNC-01  access_mode 必须被校验，非法值不能静默变 trusted')

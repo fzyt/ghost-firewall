@@ -1124,6 +1124,8 @@ class SpaWatcher:
         self._conf_cache = None
         self._raw_cfg = {}
         self._conf_at = 0.0
+        self._keys_cache = None
+        self._keys_stat = None
 
     # ── 生命周期 ────────────────────────────────────────────────────
 
@@ -1166,7 +1168,27 @@ class SpaWatcher:
             self._generation += 1
             self._conf_cache = None
             self._conf_at = 0.0
+            self._keys_cache = None
+            self._keys_stat = None
         self._reload_event.set()
+
+    def _load_keys_cached(self):
+        try:
+            st = os.stat(self._secret_path)
+        except OSError:
+            with self._lock:
+                self._keys_cache = None
+                self._keys_stat = None
+            return {}
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with self._lock:
+            if self._keys_cache is not None and self._keys_stat == sig:
+                return dict(self._keys_cache)
+        keys = load_spa_keys(self._secret_path)
+        with self._lock:
+            self._keys_cache = dict(keys)
+            self._keys_stat = sig
+        return dict(keys)
 
     # ── 配置（按事件/周期刷新，handle_packet 不每包读盘）────────────
 
@@ -1344,7 +1366,7 @@ class SpaWatcher:
             if any(b not in _ASCII_B64_BYTES for b in raw):
                 return self._reject('包包含非 ASCII Base64 字符')
             conf = self._effective_config()
-            keys = load_spa_keys(self._secret_path)
+            keys = self._load_keys_cached()
             if not keys.get('key_b64') or not keys.get('hmac_key_b64'):
                 return self._reject('未配置密钥')
             packet = raw.decode('ascii')

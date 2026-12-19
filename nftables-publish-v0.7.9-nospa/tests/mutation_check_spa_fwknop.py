@@ -73,10 +73,31 @@ MUTATIONS = [
      TPL,
      [("""_SPA_RULE_V4_FMT = ('        meta nfproto ipv4 udp dport %d '
                     'add @spa_rate4 { ip saddr limit rate 5/minute burst 5 packets } '
+                    'limit rate 30/second burst 60 packets '
                     'accept comment "spa-fwknop-v4"')""",
        """_SPA_RULE_V4_FMT = ('        meta nfproto ipv4 udp dport %d '
                     'limit rate 5/second burst 10 packets '
                     'accept comment "spa-fwknop-v4"')""")]),
+
+    # H3: 全局总上限放到逐源限速之前（单源可耗尽全局桶或失去逐源保护）
+    ('H3  SPA 规则把全局总上限挪到逐源限速之前',
+     TPL,
+     [("""_SPA_RULE_V4_FMT = ('        meta nfproto ipv4 udp dport %d '
+                    'add @spa_rate4 { ip saddr limit rate 5/minute burst 5 packets } '
+                    'limit rate 30/second burst 60 packets '
+                    'accept comment "spa-fwknop-v4"')""",
+       """_SPA_RULE_V4_FMT = ('        meta nfproto ipv4 udp dport %d '
+                    'limit rate 30/second burst 60 packets '
+                    'add @spa_rate4 { ip saddr limit rate 5/minute burst 5 packets } '
+                    'accept comment "spa-fwknop-v4"')"""),
+      ("""_SPA_RULE_V6_FMT = ('        meta nfproto ipv6 udp dport %d '
+                    'add @spa_rate6 { ip6 saddr limit rate 5/minute burst 5 packets } '
+                    'limit rate 30/second burst 60 packets '
+                    'accept comment "spa-fwknop-v6"')""",
+       """_SPA_RULE_V6_FMT = ('        meta nfproto ipv6 udp dport %d '
+                    'limit rate 30/second burst 60 packets '
+                    'add @spa_rate6 { ip6 saddr limit rate 5/minute burst 5 packets } '
+                    'accept comment "spa-fwknop-v6"')""")]),
 
     # H3: 限速集合不是 dynamic（逐源分桶失效）
     ('H3  逐源限速集合去掉 dynamic 标志',
@@ -84,21 +105,79 @@ MUTATIONS = [
      [("""    set spa_rate4 {
         type ipv4_addr;
         flags dynamic,timeout;
+        size 65535;
+        timeout 60s;
+    }
+    set spa_rate6 {
+        type ipv6_addr;
+        flags dynamic,timeout;
+        size 65535;
+        timeout 60s;
+    }""",
+       """    set spa_rate4 {
+        type ipv4_addr;
+        flags timeout;
+        size 65535;
+        timeout 60s;
+    }
+    set spa_rate6 {
+        type ipv6_addr;
+        flags timeout;
+        size 65535;
+        timeout 60s;
+    }""")]),
+
+    # H3: 动态限流集合去掉容量上限（可被大量伪造源打爆内存/加载失败）
+    ('H3  spa_rate4/spa_rate6 去掉 size 65535 容量上限',
+     TPL,
+     [("""    set spa_rate4 {
+        type ipv4_addr;
+        flags dynamic,timeout;
+        size 65535;
+        timeout 60s;
+    }
+    set spa_rate6 {
+        type ipv6_addr;
+        flags dynamic,timeout;
+        size 65535;
+        timeout 60s;
+    }""",
+       """    set spa_rate4 {
+        type ipv4_addr;
+        flags dynamic,timeout;
+        timeout 60s;
+    }
+    set spa_rate6 {
+        type ipv6_addr;
+        flags dynamic,timeout;
+        timeout 60s;
+    }""")]),
+
+    # H3: 动态限流集合超时退回 2m（元素滞留过久）
+    ('H3  spa_rate4/spa_rate6 超时退回 2m',
+     TPL,
+     [("""    set spa_rate4 {
+        type ipv4_addr;
+        flags dynamic,timeout;
+        size 65535;
+        timeout 60s;
+    }
+    set spa_rate6 {
+        type ipv6_addr;
+        flags dynamic,timeout;
+        size 65535;
+        timeout 60s;
+    }""",
+       """    set spa_rate4 {
+        type ipv4_addr;
+        flags dynamic,timeout;
+        size 65535;
         timeout 2m;
     }
     set spa_rate6 {
         type ipv6_addr;
         flags dynamic,timeout;
-        timeout 2m;
-    }""",
-       """    set spa_rate4 {
-        type ipv4_addr;
-        flags timeout;
-        timeout 2m;
-    }
-    set spa_rate6 {
-        type ipv6_addr;
-        flags timeout;
+        size 65535;
         timeout 2m;
     }""")]),
 
@@ -217,6 +296,8 @@ MUTATIONS = [
             self._generation += 1
             self._conf_cache = None
             self._conf_at = 0.0
+            self._keys_cache = None
+            self._keys_stat = None
         self._reload_event.set()""",
        """    def reload(self):
         \"\"\"配置或密钥变了：清缓存、推进 generation、唤醒监听线程重绑。\"\"\"
