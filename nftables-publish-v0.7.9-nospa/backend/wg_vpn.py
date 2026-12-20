@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from urllib.parse import quote, urlencode
 
 import platform_mode
 
@@ -708,6 +709,119 @@ def build_client_conf(wg_cfg, peer, secrets, lan_cidr='192.168.1.0/24'):
         'PersistentKeepalive = 25',
     ])
     return '\n'.join(lines) + '\n'
+
+
+def _shadowrocket_peer_data(wg_cfg, peer, secrets):
+    """归一 Shadowrocket 导出所需字段，并做与客户端配置一致的校验。"""
+    cfg = wg_cfg if isinstance(wg_cfg, dict) else {}
+    sec = secrets if isinstance(secrets, dict) else {}
+    if not isinstance(peer, dict):
+        raise WgError('peer 数据非法')
+    pid = str(peer.get('id') or '')
+    psec = (sec.get('peers') or {}).get(pid)
+    if not isinstance(psec, dict) or not str(psec.get('private_key') or '').strip():
+        raise WgError('设备 %s 缺少私钥' % (peer.get('name') or pid))
+    private_key = str(psec.get('private_key') or '').strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in private_key):
+        raise WgError('设备私钥非法')
+    server_pub = str(sec.get('server_public_key') or '').strip()
+    if not server_pub:
+        raise WgError('缺少服务端公钥')
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in server_pub):
+        raise WgError('服务端公钥非法')
+    psk = str(psec.get('preshared_key') or '').strip()
+    if psk and any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in psk):
+        raise WgError('预共享密钥非法')
+    host, ep_port = _parse_endpoint_raw(cfg.get('endpoint'))
+    if not host:
+        raise WgError('尚未配置 Endpoint，无法生成客户端配置')
+    port = _as_int_strict(cfg.get('port', 51820), 1, 65535, 'port')
+    final_port = ep_port if ep_port is not None else port
+    mtu = _as_int_strict(cfg.get('mtu', 1420), 1280, 1500, 'mtu')
+    address = _validate_peer_address(peer.get('address'))
+    ip = address.split('/', 1)[0]
+    dns = _validate_dns(cfg.get('dns'))
+    name = _validate_peer_name(peer.get('name'))
+    mode = _validate_allowed_mode(peer.get('allowed_mode'))
+    return {
+        'name': name,
+        'server': host,
+        'port': final_port,
+        'private_key': private_key,
+        'public_key': server_pub,
+        'preshared_key': psk,
+        'ip': ip,
+        'mtu': mtu,
+        'dns': dns,
+        'keepalive': 25,
+        'mode': mode,
+    }
+
+
+def build_shadowrocket_fields(wg_cfg, peer, secrets):
+    """返回 Shadowrocket 导出的明文参数对照字段。"""
+    data = _shadowrocket_peer_data(wg_cfg, peer, secrets)
+    return {
+        'name': data['name'],
+        'server': data['server'],
+        'port': data['port'],
+        'private_key': data['private_key'],
+        'public_key': data['public_key'],
+        'preshared_key': data['preshared_key'],
+        'ip': data['ip'],
+        'mtu': data['mtu'],
+        'dns': data['dns'],
+        'keepalive': data['keepalive'],
+    }
+
+
+def build_shadowrocket_uri(wg_cfg, peer, secrets):
+    """生成 wg:// 导入链接（参数经 urlencode 编码，末尾带节点名）。"""
+    data = _shadowrocket_peer_data(wg_cfg, peer, secrets)
+    if ':' in data['server']:
+        authority = '[%s]:%d' % (data['server'], data['port'])
+    else:
+        authority = '%s:%d' % (data['server'], data['port'])
+    params = [
+        ('publicKey', data['public_key']),
+        ('privateKey', data['private_key']),
+    ]
+    if data['preshared_key']:
+        params.append(('presharedKey', data['preshared_key']))
+    params.extend([
+        ('ip', data['ip']),
+        ('mtu', data['mtu']),
+        ('keepalive', data['keepalive']),
+    ])
+    if data['dns']:
+        params.append(('dns', data['dns']))
+    params.append(('udp', 1))
+    return 'wg://%s?%s#%s' % (
+        authority, urlencode(params), quote(data['name']))
+
+
+def build_shadowrocket_rules(wg_cfg, peer, lan_cidr='192.168.1.0/24'):
+    """生成 Shadowrocket 分流规则参考文本。"""
+    if not isinstance(peer, dict):
+        raise WgError('peer 数据非法')
+    name = _validate_peer_name(peer.get('name'))
+    mode = _validate_allowed_mode(peer.get('allowed_mode'))
+    if mode == 'all':
+        return ('当前设备为全局代理模式（AllowedIPs = 0.0.0.0/0, ::/0），'
+                'Shadowrocket 将接管全部流量。\n'
+                '如需自定义分流，可在配置末尾使用：\n'
+                'FINAL,%s' % name)
+    subnet = wg_subnet(wg_cfg)
+    if not subnet:
+        raise WgError('服务端 address 非法，无法计算分流网段')
+    try:
+        lan_net = ipaddress.ip_network(str(lan_cidr).strip(), strict=False)
+    except ValueError:
+        raise WgError('lan_cidr 非法：%r' % (lan_cidr,))
+    return '\n'.join([
+        'IP-CIDR,%s,%s,no-resolve' % (subnet, name),
+        'IP-CIDR,%s,%s,no-resolve' % (lan_net, name),
+    ])
 
 
 def _run_checked(runner, cmd, input_text=None):

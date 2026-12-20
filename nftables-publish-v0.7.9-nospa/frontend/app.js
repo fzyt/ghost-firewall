@@ -337,8 +337,13 @@ function app() {
         error: '',
         peer_id: '',
         peer_name: '',
+        tab: 'wireguard',
         client_conf: '',
         qr_data_uri: '',
+        shadowrocket_uri: '',
+        shadowrocket_qr_data_uri: '',
+        shadowrocket_rules: '',
+        shadowrocket_fields: null,
       },
     },
     loading: false,
@@ -821,7 +826,10 @@ function app() {
       if (this.wg && this.wg.qrModal) {
         this.wg.qrModal = {
           show: false, loading: false, error: '',
-          peer_id: '', peer_name: '', client_conf: '', qr_data_uri: '',
+          peer_id: '', peer_name: '', tab: 'wireguard',
+          client_conf: '', qr_data_uri: '',
+          shadowrocket_uri: '', shadowrocket_qr_data_uri: '',
+          shadowrocket_rules: '', shadowrocket_fields: null,
         };
       }
       if (this.spa) {
@@ -3281,8 +3289,13 @@ function app() {
             error: '',
             peer_id: (d.peer && d.peer.id) || '',
             peer_name: (d.peer && d.peer.name) || name,
+            tab: 'wireguard',
             client_conf: d.client_conf || '',
             qr_data_uri: d.qr_data_uri || '',
+            shadowrocket_uri: d.shadowrocket_uri || '',
+            shadowrocket_qr_data_uri: d.shadowrocket_qr_data_uri || '',
+            shadowrocket_rules: d.shadowrocket_rules || '',
+            shadowrocket_fields: d.shadowrocket_fields || null,
           };
         }
         this.showToast('设备已添加', 'success');
@@ -3339,8 +3352,13 @@ function app() {
         error: '',
         peer_id: peer.id,
         peer_name: peer.name || '',
+        tab: 'wireguard',
         client_conf: '',
         qr_data_uri: '',
+        shadowrocket_uri: '',
+        shadowrocket_qr_data_uri: '',
+        shadowrocket_rules: '',
+        shadowrocket_fields: null,
       };
       try {
         const r = await api.get('/api/wg/peers/' + peer.id + '/config');
@@ -3351,8 +3369,13 @@ function app() {
           error: '',
           peer_id: (d.peer && d.peer.id) || peer.id,
           peer_name: (d.peer && d.peer.name) || peer.name || '',
+          tab: 'wireguard',
           client_conf: d.client_conf || '',
           qr_data_uri: d.qr_data_uri || '',
+          shadowrocket_uri: d.shadowrocket_uri || '',
+          shadowrocket_qr_data_uri: d.shadowrocket_qr_data_uri || '',
+          shadowrocket_rules: d.shadowrocket_rules || '',
+          shadowrocket_fields: d.shadowrocket_fields || null,
         };
         if (!d.client_conf) {
           this.wg.qrModal.error = '尚未生成客户端配置（请先保存公网地址并启用 WireGuard）';
@@ -3374,8 +3397,13 @@ function app() {
         error: '',
         peer_id: '',
         peer_name: '',
+        tab: 'wireguard',
         client_conf: '',
         qr_data_uri: '',
+        shadowrocket_uri: '',
+        shadowrocket_qr_data_uri: '',
+        shadowrocket_rules: '',
+        shadowrocket_fields: null,
       };
     },
 
@@ -3388,6 +3416,34 @@ function app() {
       try {
         await navigator.clipboard.writeText(text);
         this.showToast('配置已复制', 'success');
+      } catch (e) {
+        this.showToast('复制失败，请手动选择文本复制', 'error');
+      }
+    },
+
+    async copyShadowrocketUri() {
+      const text = this.wg.qrModal.shadowrocket_uri || '';
+      if (!text) {
+        this.showToast('没有可复制的 wg:// 链接', 'error');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        this.showToast('wg:// 链接已复制', 'success');
+      } catch (e) {
+        this.showToast('复制失败，请手动选择文本复制', 'error');
+      }
+    },
+
+    async copyShadowrocketRules() {
+      const text = this.wg.qrModal.shadowrocket_rules || '';
+      if (!text) {
+        this.showToast('没有可复制的分流规则', 'error');
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        this.showToast('分流规则已复制', 'success');
       } catch (e) {
         this.showToast('复制失败，请手动选择文本复制', 'error');
       }

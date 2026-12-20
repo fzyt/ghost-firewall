@@ -18190,12 +18190,24 @@ def api_wg_peer_create():
         qr_svg_text = ''
         qr_data_uri = ''
         client_conf = ''
+        shadowrocket_uri = ''
+        shadowrocket_qr_data_uri = ''
+        shadowrocket_rules = ''
+        shadowrocket_fields = {}
         try:
             lan_cidr = cfg_now.get('lan_subnet4') or '192.168.1.0/24'
             client_conf = wg_vpn.build_client_conf(
                 wg_now, peer, secrets, lan_cidr=lan_cidr)
             qr_svg_text = qr_svg.make_qr_svg(client_conf)
             qr_data_uri = qr_svg.make_qr_data_uri(client_conf)
+            shadowrocket_uri = wg_vpn.build_shadowrocket_uri(
+                wg_now, peer, secrets)
+            shadowrocket_qr_data_uri = qr_svg.make_qr_data_uri(
+                shadowrocket_uri)
+            shadowrocket_rules = wg_vpn.build_shadowrocket_rules(
+                wg_now, peer, lan_cidr=lan_cidr)
+            shadowrocket_fields = wg_vpn.build_shadowrocket_fields(
+                wg_now, peer, secrets)
         except wg_vpn.WgError as e:
             if not warning:
                 warning = '设备已保存，但客户端配置尚未生成：%s' % e
@@ -18207,11 +18219,19 @@ def api_wg_peer_create():
         qr_svg_text = ''
         qr_data_uri = ''
         client_conf = ''
+        shadowrocket_uri = ''
+        shadowrocket_qr_data_uri = ''
+        shadowrocket_rules = ''
+        shadowrocket_fields = {}
     return jsonify({'success': True, 'data': {
         'peer': wg_vpn.sanitized_peer(peer),
         'client_conf': client_conf,
         'qr_svg': qr_svg_text,
         'qr_data_uri': qr_data_uri,
+        'shadowrocket_uri': shadowrocket_uri,
+        'shadowrocket_qr_data_uri': shadowrocket_qr_data_uri,
+        'shadowrocket_rules': shadowrocket_rules,
+        'shadowrocket_fields': shadowrocket_fields,
         'applied': applied,
         'warning': warning,
     }})
@@ -18392,6 +18412,14 @@ def api_wg_peer_config(peer_id):
             wg_cfg, peer, secrets, lan_cidr=lan_cidr)
         svg = qr_svg.make_qr_svg(client_conf)
         uri = qr_svg.make_qr_data_uri(client_conf)
+        shadowrocket_uri = wg_vpn.build_shadowrocket_uri(
+            wg_cfg, peer, secrets)
+        shadowrocket_qr_data_uri = qr_svg.make_qr_data_uri(
+            shadowrocket_uri)
+        shadowrocket_rules = wg_vpn.build_shadowrocket_rules(
+            wg_cfg, peer, lan_cidr=lan_cidr)
+        shadowrocket_fields = wg_vpn.build_shadowrocket_fields(
+            wg_cfg, peer, secrets)
     except wg_vpn.WgError as e:
         return jsonify({'success': False, 'code': 'WG_INVALID',
                         'message': str(e)}), 400
@@ -18405,6 +18433,10 @@ def api_wg_peer_config(peer_id):
         'client_conf': client_conf,
         'qr_svg': svg,
         'qr_data_uri': uri,
+        'shadowrocket_uri': shadowrocket_uri,
+        'shadowrocket_qr_data_uri': shadowrocket_qr_data_uri,
+        'shadowrocket_rules': shadowrocket_rules,
+        'shadowrocket_fields': shadowrocket_fields,
     }})
 
 

@@ -4945,22 +4945,65 @@
         <div x-show="wg.qrModal.loading" class="text-center py-8 text-gray-400">正在生成配置与二维码…</div>
         <div x-show="wg.qrModal.error" class="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700"
           x-text="wg.qrModal.error"></div>
-        <div x-show="!wg.qrModal.loading && wg.qrModal.qr_data_uri" class="flex flex-col items-center gap-2">
-          <img :src="wg.qrModal.qr_data_uri" alt="WireGuard 二维码"
-            class="w-64 h-64 border rounded bg-white p-2 object-contain" />
-          <p class="text-xs text-gray-500">用 WireGuard 客户端扫描二维码即可导入（纯离线生成，不加载外部资源）。</p>
+        <div x-show="!wg.qrModal.loading" class="flex border-b">
+          <button type="button" @click="wg.qrModal.tab = 'wireguard'"
+            :class="wg.qrModal.tab === 'wireguard' ? 'border-b-2 border-black font-semibold text-black' : 'text-gray-500'"
+            class="px-4 py-2 text-sm">WireGuard（官方客户端）</button>
+          <button type="button" @click="wg.qrModal.tab = 'shadowrocket'"
+            :class="wg.qrModal.tab === 'shadowrocket' ? 'border-b-2 border-black font-semibold text-black' : 'text-gray-500'"
+            class="px-4 py-2 text-sm">Shadowrocket（小火箭）</button>
         </div>
-        <div x-show="!wg.qrModal.loading && wg.qrModal.client_conf">
-          <label class="block text-xs font-medium text-gray-600 mb-1">客户端配置（.conf）</label>
-          <textarea readonly x-model="wg.qrModal.client_conf" rows="12"
-            autocomplete="off" spellcheck="false" autocapitalize="off"
-            class="w-full border rounded px-2 py-1 text-xs font-mono bg-white"></textarea>
+        <div x-show="!wg.qrModal.loading && wg.qrModal.tab === 'wireguard'" class="space-y-4">
+          <div x-show="wg.qrModal.qr_data_uri" class="flex flex-col items-center gap-2">
+            <img :src="wg.qrModal.qr_data_uri" alt="WireGuard 二维码"
+              class="w-64 h-64 border rounded bg-white p-2 object-contain" />
+            <p class="text-xs text-gray-500">用 WireGuard 客户端扫描二维码即可导入（纯离线生成，不加载外部资源）。</p>
+          </div>
+          <div x-show="wg.qrModal.client_conf">
+            <label class="block text-xs font-medium text-gray-600 mb-1">客户端配置（.conf）</label>
+            <textarea readonly x-model="wg.qrModal.client_conf" rows="12"
+              autocomplete="off" spellcheck="false" autocapitalize="off"
+              class="w-full border rounded px-2 py-1 text-xs font-mono bg-white"></textarea>
+          </div>
+        </div>
+        <div x-show="!wg.qrModal.loading && wg.qrModal.tab === 'shadowrocket'" class="space-y-4">
+          <div x-show="wg.qrModal.shadowrocket_qr_data_uri" class="flex flex-col items-center gap-2">
+            <img :src="wg.qrModal.shadowrocket_qr_data_uri" alt="Shadowrocket 二维码"
+              class="w-64 h-64 border rounded bg-white p-2 object-contain" />
+            <p class="text-xs text-gray-500">用 Shadowrocket 扫描二维码即可导入（纯离线生成，不加载外部资源）。</p>
+          </div>
+          <div x-show="wg.qrModal.shadowrocket_uri">
+            <label class="block text-xs font-medium text-gray-600 mb-1">wg:// 导入链接</label>
+            <textarea readonly x-model="wg.qrModal.shadowrocket_uri" rows="4"
+              autocomplete="off" spellcheck="false" autocapitalize="off"
+              class="w-full border rounded px-2 py-1 text-xs font-mono bg-white"></textarea>
+          </div>
+          <div x-show="wg.qrModal.shadowrocket_fields" class="grid grid-cols-2 gap-2 text-xs bg-gray-50 border rounded p-3">
+            <div><span class="text-gray-500">节点名称：</span><span class="font-mono" x-text="wg.qrModal.shadowrocket_fields ? wg.qrModal.shadowrocket_fields.name : ''"></span></div>
+            <div><span class="text-gray-500">服务器：</span><span class="font-mono" x-text="wg.qrModal.shadowrocket_fields ? wg.qrModal.shadowrocket_fields.server : ''"></span></div>
+            <div><span class="text-gray-500">端口：</span><span class="font-mono" x-text="wg.qrModal.shadowrocket_fields ? wg.qrModal.shadowrocket_fields.port : ''"></span></div>
+            <div><span class="text-gray-500">客户端 IP：</span><span class="font-mono" x-text="wg.qrModal.shadowrocket_fields ? wg.qrModal.shadowrocket_fields.ip : ''"></span></div>
+            <div><span class="text-gray-500">MTU：</span><span class="font-mono" x-text="wg.qrModal.shadowrocket_fields ? wg.qrModal.shadowrocket_fields.mtu : ''"></span></div>
+            <div><span class="text-gray-500">预共享密钥：</span><span x-text="wg.qrModal.shadowrocket_fields && wg.qrModal.shadowrocket_fields.preshared_key ? '已启用' : '未启用'"></span></div>
+            <div><span class="text-gray-500">DNS：</span><span class="font-mono" x-text="wg.qrModal.shadowrocket_fields && wg.qrModal.shadowrocket_fields.dns ? wg.qrModal.shadowrocket_fields.dns : '未设置'"></span></div>
+            <div><span class="text-gray-500">保活间隔：</span><span class="font-mono" x-text="wg.qrModal.shadowrocket_fields ? wg.qrModal.shadowrocket_fields.keepalive : ''"></span></div>
+          </div>
+          <div x-show="wg.qrModal.shadowrocket_rules">
+            <label class="block text-xs font-medium text-gray-600 mb-1">分流规则参考</label>
+            <textarea readonly x-model="wg.qrModal.shadowrocket_rules" rows="4"
+              autocomplete="off" spellcheck="false" autocapitalize="off"
+              class="w-full border rounded px-2 py-1 text-xs font-mono bg-white"></textarea>
+            <button type="button" @click="copyShadowrocketRules()" :disabled="!wg.qrModal.shadowrocket_rules"
+              class="mt-2 px-4 py-2 border rounded text-sm hover:bg-gray-50 disabled:opacity-50">复制分流规则</button>
+          </div>
         </div>
       </div>
       <div class="p-4 border-t flex justify-end gap-3">
-        <button type="button" @click="copyWgClientConf()" :disabled="!wg.qrModal.client_conf"
+        <button type="button" x-show="wg.qrModal.tab === 'shadowrocket'" @click="copyShadowrocketUri()" :disabled="!wg.qrModal.shadowrocket_uri"
+          class="px-4 py-2 border rounded text-sm hover:bg-gray-50 disabled:opacity-50">复制 wg:// 链接</button>
+        <button type="button" x-show="wg.qrModal.tab === 'wireguard'" @click="copyWgClientConf()" :disabled="!wg.qrModal.client_conf"
           class="px-4 py-2 border rounded text-sm hover:bg-gray-50 disabled:opacity-50">复制配置</button>
-        <button type="button" @click="downloadWgClientConf()" :disabled="!wg.qrModal.client_conf"
+        <button type="button" x-show="wg.qrModal.tab === 'wireguard'" @click="downloadWgClientConf()" :disabled="!wg.qrModal.client_conf"
           class="px-4 py-2 border rounded text-sm hover:bg-gray-50 disabled:opacity-50">下载 .conf</button>
         <button type="button" @click="closeWgQrModal()"
           class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800">关闭</button>

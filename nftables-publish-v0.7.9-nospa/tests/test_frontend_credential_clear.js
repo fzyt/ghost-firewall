@@ -92,6 +92,19 @@ function buildFakeThis() {
     networkConfig: { wan_pppoe_username: 'user@isp', wan_pppoe_password: 'PPPOE-PW' },
     pwModal: { show: true, old_password: 'OLD', new_password: 'NEW',
                confirm_password: 'NEW', loading: false, error: '' },
+    savedConfig: { lan_subnet4: '192.168.100.0/24' },
+    wg: {
+      qrModal: {
+        show: true, loading: false, error: '',
+        peer_id: 'peer1', peer_name: 'phone', tab: 'shadowrocket',
+        client_conf: '[Interface]\nPrivateKey = WG-SECRET',
+        qr_data_uri: 'data:image/svg+xml;base64,CONFQR',
+        shadowrocket_uri: 'wg://vpn.example.com:51820?privateKey=WG-SECRET#phone',
+        shadowrocket_qr_data_uri: 'data:image/svg+xml;base64,SRQR',
+        shadowrocket_rules: 'IP-CIDR,10.66.0.0/24,phone,no-resolve',
+        shadowrocket_fields: { private_key: 'WG-SECRET', preshared_key: 'PSK-SECRET' },
+      },
+    },
   };
 }
 
@@ -140,6 +153,18 @@ check('改密码弹窗里的三个口令被清空',
   st.pwModal.old_password === '' && st.pwModal.new_password === ''
   && st.pwModal.confirm_password === '',
   JSON.stringify(st.pwModal));
+check('savedConfig 基线快照被清空',
+  st.savedConfig === null, JSON.stringify(st.savedConfig));
+check('WG 弹窗双导出字段（含私钥/PSK/二维码/规则）被清空',
+  st.wg.qrModal.show === false
+  && st.wg.qrModal.tab === 'wireguard'
+  && st.wg.qrModal.client_conf === ''
+  && st.wg.qrModal.qr_data_uri === ''
+  && st.wg.qrModal.shadowrocket_uri === ''
+  && st.wg.qrModal.shadowrocket_qr_data_uri === ''
+  && st.wg.qrModal.shadowrocket_rules === ''
+  && st.wg.qrModal.shadowrocket_fields === null,
+  JSON.stringify(st.wg.qrModal));
 
 sec('2. 两个出口都调用了它');
 
