@@ -20,7 +20,7 @@ const LOG_LEVELS = [
 const CONFIG_SCOPE_KEYS = {
   network: ['wan_if_mode', 'wan_if', 'router_ip4', 'router_ip6'],
   knock: ['knock1_port', 'knock2_port', 'knock3_port', 'knock4_port',
-          'knock_protocol', 'whitelist_timeout'],
+          'knock_protocol', 'knock_enabled', 'whitelist_timeout'],
   forward: ['forward_rules'],
   security: ['access_mode', 'trusted_ip4', 'trusted_ip6',
              'lan_allowed_ports', 'luci_enabled', 'server_ssh_open',
@@ -226,7 +226,7 @@ function app() {
       webhook_on_ddns_update: false,
       webhook_ddns_include_ip: true,
     },
-    // 端口敲门页面：顶部总览 + 3 个独立子标签 + 3 档互斥模式。
+    // 端口敲门页面：顶部总览 + 3 个独立子标签 + 4 选 1 互斥模式。
     knockTab: 'knock',
     knockMode: 'static',
     savedKnockMode: 'static',
@@ -986,6 +986,8 @@ function app() {
         if (!this.config.access_mode) this.config.access_mode = 'lan';
         // 敲门协议：旧配置没有这个键时回落 udp（保持既有行为）
         if (!this.config.knock_protocol) this.config.knock_protocol = 'udp';
+        // 端口敲门总开关：旧配置缺省默认开启（保持既有行为）
+        if (this.config.knock_enabled === undefined) this.config.knock_enabled = true;
         if (!this.config.wan_if_mode) this.config.wan_if_mode = 'auto';
         if (!this.config.forward_rules || this.config.forward_rules.length === 0) {
           this.config.forward_rules = [];
@@ -1004,6 +1006,7 @@ function app() {
         if (!this.config.access_mode) this.config.access_mode = 'lan';
         if (!this.config.wan_pppoe) this.config.wan_pppoe = false;
         if (!this.config.wan_if_mode) this.config.wan_if_mode = 'auto';
+        if (this.config.knock_enabled === undefined) this.config.knock_enabled = true;
         if (this.config.dns_lan_resolver_enabled === undefined) this.config.dns_lan_resolver_enabled = false;
         if (!this.config.dns_lan_servers) this.config.dns_lan_servers = ['192.168.100.218'];
         if (this.config.dns_lan_log === undefined) this.config.dns_lan_log = false;
@@ -1015,6 +1018,9 @@ function app() {
     },
 
     async saveConfig(scope = '') {
+      if ((!scope || scope === 'knock') && this.knockMode === 'static') {
+        this.config.knock_enabled = true;
+      }
       const multipliers = { s: 1, m: 60, h: 3600 };
       if (!scope || scope === 'knock') {
         const timeoutSeconds = this.whitelistTimeoutValue * (multipliers[this.whitelistTimeoutUnit] || 1);
@@ -1073,6 +1079,11 @@ function app() {
         this.diffModal.loading = false;
       }
       // 弹窗打开，等用户点"确认保存"或"取消"
+    },
+
+    async saveKnockDisabled() {
+      this.config.knock_enabled = false;
+      await this.saveConfig('knock');
     },
 
     isScopeDirty(scope) {
@@ -1252,6 +1263,17 @@ function app() {
 
     async afterKnockStaticSaved() {
       if (this.currentNav !== 'knock') return;
+      if (this.knockMode === 'off') {
+        this.knockDirty = false;
+        this.savedKnockMode = 'off';
+        this.config.knock_enabled = false;
+        if (this.savedConfig) this.savedConfig.knock_enabled = false;
+        this.knockMessage = '端口敲门已关闭：请到「防火墙规则」页点击「应用规则」后生效';
+        try {
+          await this.loadTotpKnockConfig();
+        } catch (_) {}
+        return;
+      }
       this.knockDirty = false;
       let totpClosed = true;
       if (this.knockMode === 'static' && this.totpKnock && this.totpKnock.enabled) {
@@ -2667,6 +2689,7 @@ function app() {
 
     // ── 端口敲门页面：总览摘要、三档模式切换与未保存提示 ──────────
     knockModeSummary() {
+      if (this.savedKnockMode === 'off') return '已关闭（仅 SPA / VPN / 白名单）';
       if (this.savedKnockMode === 'draytek_totp') return 'iOS PortKnock (DrayTek TOTP)';
       if (this.savedKnockMode === 'ghost_4port') return 'TOTP 全动态 4 端口';
       const proto = String(
@@ -2678,6 +2701,7 @@ function app() {
     },
 
     knockModeLabel(mode) {
+      if (mode === 'off') return '已关闭（仅使用 SPA / VPN / 白名单）';
       if (mode === 'draytek_totp') return 'iOS PortKnock (DrayTek TOTP)';
       if (mode === 'ghost_4port') return 'TOTP 全动态 4 端口';
       return '固定 4 端口';
@@ -2693,7 +2717,8 @@ function app() {
 
     backToActiveKnockMode() {
       this.knockMode = this.savedKnockMode;
-      if (this.savedKnockMode !== 'static' && this.totpKnock) {
+      if ((this.savedKnockMode === 'ghost_4port' || this.savedKnockMode === 'draytek_totp')
+          && this.totpKnock) {
         this.totpKnock.mode = this.savedKnockMode;
       }
       this.knockMessage = '';
@@ -2716,9 +2741,11 @@ function app() {
     },
 
     selectKnockMode(mode) {
-      if (!['static', 'ghost_4port', 'draytek_totp'].includes(mode)) return;
+      if (!['off', 'static', 'ghost_4port', 'draytek_totp'].includes(mode)) return;
       this.knockMode = mode;
-      if (this.totpKnock && mode !== 'static') this.totpKnock.mode = mode;
+      if (this.totpKnock && (mode === 'ghost_4port' || mode === 'draytek_totp')) {
+        this.totpKnock.mode = mode;
+      }
       this.knockDirty = (mode !== this.savedKnockMode) || this.knockDirty;
       this.knockMessage = '';
     },
@@ -2963,7 +2990,9 @@ function app() {
       this.totpKnock.prefix_port1 = Number(data.prefix_port1 || 5555);
       this.totpKnock.prefix_port2 = Number(data.prefix_port2 || 5556);
       this.totpKnock.server = data.server || '';
-      this.savedKnockMode = this.totpKnock.enabled ? this.totpKnock.mode : 'static';
+      const knockOff = !!(this.config && this.config.knock_enabled === false);
+      this.savedKnockMode = knockOff ? 'off'
+        : (this.totpKnock.enabled ? this.totpKnock.mode : 'static');
       if (!this.knockDirty) {
         this.knockMode = this.savedKnockMode;
       }
@@ -3018,6 +3047,8 @@ function app() {
           server: this.totpKnock.server || '',
         });
         this.knockDirty = false;
+        this.config.knock_enabled = true;
+        if (this.savedConfig) this.savedConfig.knock_enabled = true;
         this.applyTotpKnockData(unwrap(r) || {});
         this.totpKnock.message = '保存成功：TOTP 配置已保存，请到「防火墙规则」页点击「应用规则」后生效';
         this.knockMessage = this.totpKnock.message;

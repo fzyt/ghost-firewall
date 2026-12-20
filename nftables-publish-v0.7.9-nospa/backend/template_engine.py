@@ -610,6 +610,40 @@ def _inject_standalone_public_rules(template, variables):
     return '\n'.join(lines)
 
 
+_KNOCK_JUMP_RE = re.compile(
+    r'\bjump\s+(?:knock_wan_v4|knock_wan_v6|knock_lan|knock_v4|knock_v6)\s*$')
+
+
+def _apply_knock_disabled(template, variables):
+    """关闭端口敲门时移除受控表输入链里的所有敲门跳转行。
+
+    必须在 SPA / WireGuard / 独立反代规则注入完成之后调用：这些注入都以
+    jump knock_* 行作为锚点，先删跳转会让它们找不到插入位置。
+    KNOCK_ENABLED 缺省或不是 false 时原样返回，保证既有渲染逐字节不变。
+    """
+    if str(variables.get('KNOCK_ENABLED') or 'true').strip().lower() != 'false':
+        return template
+    if not (re.search(r'^table inet ghost_fw \{$', template, re.M)
+            or re.search(r'^table inet fw4 \{$', template, re.M)):
+        print('[WARN] 模板里认不出受控表名，关闭敲门的跳转移除未执行', flush=True)
+        return template
+    lines = template.split('\n')
+    remove = set()
+    for cname in ('input_wan', 'input_lan', 'input'):
+        span = _find_chain_span(lines, cname)
+        if span is None:
+            continue
+        for i in range(span[0] + 1, span[1]):
+            line = lines[i]
+            if line.lstrip().startswith('#'):
+                continue
+            if _KNOCK_JUMP_RE.search(line):
+                remove.add(i)
+    if not remove:
+        return template
+    return '\n'.join(l for i, l in enumerate(lines) if i not in remove)
+
+
 def generate_rules(variables, log_switches, list_elements=None):
     """
     根据变量和日志开关生成最终规则。
@@ -648,6 +682,9 @@ def generate_rules(variables, log_switches, list_elements=None):
 
     # 独立反代 public_direct 端口：在敲门跳转之前放行（空串时原样返回）。
     template = _inject_standalone_public_rules(template, variables)
+
+    # 关闭端口敲门：移除敲门入口跳转（必须排在所有以 jump knock_* 为锚点的注入之后）。
+    template = _apply_knock_disabled(template, variables)
 
     # 0. 处理中国IP拦截开关（在日志开关之前，因为日志开关依赖这些行）
     if variables.get("CHINA_IP_BLOCK") == "true":

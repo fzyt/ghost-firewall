@@ -125,21 +125,28 @@ const tick = () => new Promise(r => setTimeout(r, 0));
     ok('app.js 声明 savedKnockMode 默认 static 并在清理时重置',
       /savedKnockMode: 'static'/.test(appjs)
       && /this\.savedKnockMode = 'static'/.test(appjs));
-    ok('端口敲门三档单选模式卡片齐全',
-      knockBlock.includes("selectKnockMode('static')")
+    ok('CONFIG_SCOPE_KEYS.knock 包含 knock_enabled',
+      /'knock_protocol', 'knock_enabled', 'whitelist_timeout'/.test(appjs));
+    ok('端口敲门四选一模式卡片齐全（含关闭端口敲门）',
+      knockBlock.includes("selectKnockMode('off')")
+      && knockBlock.includes("selectKnockMode('static')")
       && knockBlock.includes("selectKnockMode('ghost_4port')")
       && knockBlock.includes("selectKnockMode('draytek_totp')")
+      && knockBlock.includes('关闭端口敲门')
       && knockBlock.includes('固定 4 端口')
       && knockBlock.includes('TOTP 全动态 4 端口')
       && knockBlock.includes('iOS PortKnock（DrayTek TOTP）'));
-    ok('三档模式含互斥说明、生效中/待切换/未启用徽章与返回当前生效模式按钮',
-      knockBlock.includes('三选一互斥，同时仅 1 种生效')
+    ok('四选一模式含互斥说明、生效中/待切换/未启用徽章与返回当前生效模式按钮',
+      knockBlock.includes('四选一互斥，同时仅 1 种生效（可彻底关闭）')
+      && knockBlock.includes('四种状态互斥，同时仅 1 种生效')
       && knockBlock.includes('生效中')
       && knockBlock.includes('待切换（未保存）')
       && knockBlock.includes('未启用')
+      && knockBlock.includes("isKnockModeActive('off')")
       && knockBlock.includes("isKnockModeActive('static')")
       && knockBlock.includes("isKnockModeActive('ghost_4port')")
       && knockBlock.includes("isKnockModeActive('draytek_totp')")
+      && knockBlock.includes("isKnockModePending('off')")
       && knockBlock.includes("isKnockModePending('static')")
       && knockBlock.includes("isKnockModePending('ghost_4port')")
       && knockBlock.includes("isKnockModePending('draytek_totp')")
@@ -148,6 +155,13 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && knockBlock.includes('knockModeLabel(savedKnockMode)')
       && knockBlock.includes('knockModeLabel(knockMode)')
       && knockBlock.includes('返回当前生效模式'));
+    ok('关闭端口敲门面板含保存按钮、未保存提示与说明',
+      knockBlock.includes('x-show="knockMode === \'off\'"')
+      && knockBlock.includes('@click="saveKnockDisabled()"')
+      && knockBlock.includes('保存并关闭端口敲门')
+      && knockBlock.includes('不影响 SPA 单包授权、WireGuard VPN 与黑白名单')
+      && knockBlock.includes('grid-cols-1 md:grid-cols-2 lg:grid-cols-4')
+      && knockBlock.includes('x-show="knockMode === \'ghost_4port\' || knockMode === \'draytek_totp\'"'));
     ok('固定 4 端口面板含 4 端口/协议/保存与自动关闭 TOTP 提示',
       knockBlock.includes('x-model.number="config.knock1_port"')
       && knockBlock.includes('x-model.number="config.knock4_port"')
@@ -578,6 +592,19 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && state.knockDirty === false
       && state.totpKnock.message.includes('保存成功')
       && state.totpKnock.message.includes('应用规则'));
+    ok('saveTotpKnockConfig 成功后自动恢复 knock_enabled=true',
+      state.config.knock_enabled === true);
+
+    stubApi(ctx, { post: { '/api/rules/preview-changes': {
+      data: { diff: { added: [], removed: [] }, risks: [], new_rules_text: '' },
+    } } });
+    state.knockMode = 'static';
+    state.config.knock_enabled = false;
+    await state.saveConfig('knock');
+    ok('saveConfig 在静态模式保存时强制 knock_enabled=true',
+      state.config.knock_enabled === true
+      && state.diffModal.pendingConfig
+      && state.diffModal.pendingConfig.knock_enabled === true);
 
     // 切回 ghost_4port 保存时提交 mode=ghost_4port 且 enabled=true
     stubApi(ctx, { post: { '/api/totp-knock/config': {
@@ -642,6 +669,86 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && state.knockModeSummary().startsWith('固定 4 端口')
       && state.isKnockModeActive('static') === true
       && state.isKnockModeActive('ghost_4port') === false);
+
+    // 关闭端口敲门模式：选择、返回、保存与关闭后的状态收敛
+    state.config.knock_enabled = true;
+    state.totpKnock.mode = 'ghost_4port';
+    state.selectKnockMode('off');
+    ok('selectKnockMode 支持 off 并标记未保存改动',
+      state.knockMode === 'off'
+      && state.knockDirty === true
+      && state.totpKnock.mode === 'ghost_4port'
+      && state.isKnockModePending('off') === true);
+    ok('knockModeLabel/summary 支持已关闭文案',
+      state.knockModeLabel('off') === '已关闭（仅使用 SPA / VPN / 白名单）'
+      && state.knockModeLabel('static') === '固定 4 端口');
+    state.backToActiveKnockMode();
+    ok('backToActiveKnockMode 可从 off 返回当前生效模式',
+      state.knockMode === 'static'
+      && state.knockDirty === false
+      && state.isKnockModePending('off') === false);
+
+    state.applyTotpKnockData({
+      enabled: true, mode: 'draytek_totp', period: 30, window: 1,
+      port_min: 20000, port_max: 50000,
+      prefix_port1: 5555, prefix_port2: 5556, server: '',
+      keys_set: true, preview: null, runtime: { running: false, last_error: '' },
+    });
+    ok('applyTotpKnockData 忽略 TOTP 启用状态：旧配置缺省 knock_enabled 仍视为开启',
+      state.savedKnockMode === 'draytek_totp'
+      && state.knockMode === 'draytek_totp');
+    state.config.knock_enabled = false;
+    state.knockDirty = false;
+    state.applyTotpKnockData({
+      enabled: true, mode: 'draytek_totp', period: 30, window: 1,
+      port_min: 20000, port_max: 50000,
+      prefix_port1: 5555, prefix_port2: 5556, server: '',
+      keys_set: true, preview: null, runtime: { running: false, last_error: '' },
+    });
+    ok('applyTotpKnockData 在 knock_enabled=false 时收敛为 off（即使 TOTP 曾启用）',
+      state.savedKnockMode === 'off'
+      && state.knockMode === 'off'
+      && state.knockModeSummary() === '已关闭（仅 SPA / VPN / 白名单）'
+      && state.isKnockModeActive('off') === true
+      && state.isKnockModeActive('draytek_totp') === false);
+
+    let savedScope = null;
+    const origSaveConfig = state.saveConfig;
+    state.saveConfig = async function (scope) { savedScope = scope; };
+    state.config.knock_enabled = true;
+    await state.saveKnockDisabled();
+    ok('saveKnockDisabled 置 knock_enabled=false 并走 knock scope 保存',
+      savedScope === 'knock' && state.config.knock_enabled === false);
+    state.saveConfig = origSaveConfig;
+
+    stubApi(ctx, {
+      get: {
+        '/api/totp-knock/config': {
+          data: {
+            enabled: false, mode: 'ghost_4port', period: 30, window: 1,
+            port_min: 20000, port_max: 50000,
+            prefix_port1: 5555, prefix_port2: 5556, server: '',
+            keys_set: true, preview: null,
+            runtime: { running: false, last_error: '' },
+          },
+        },
+      },
+      post: {},
+    });
+    state.currentNav = 'knock';
+    state.knockMode = 'off';
+    state.knockDirty = true;
+    state.totpKnock.enabled = true;
+    state.config.knock_enabled = false;
+    if (state.savedConfig) state.savedConfig.knock_enabled = false;
+    await state.afterKnockStaticSaved();
+    ok('off 模式保存后不发 TOTP POST、收敛为已关闭并刷新 TOTP 状态',
+      ctx.__calls.post.length === 0
+      && state.savedKnockMode === 'off'
+      && state.knockDirty === false
+      && state.totpKnock.enabled === false
+      && state.knockMessage.includes('端口敲门已关闭')
+      && state.config.knock_enabled === false);
 
     stubApi(ctx, { post: {} });
     state.currentNav = 'firewall';

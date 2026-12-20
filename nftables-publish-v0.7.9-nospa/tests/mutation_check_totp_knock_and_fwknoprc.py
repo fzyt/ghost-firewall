@@ -652,8 +652,8 @@ MUTATIONS = [
      )]),
     ('F17 selectKnockMode 拒绝 draytek_totp',
      APP_JS, [(
-         """      if (!['static', 'ghost_4port', 'draytek_totp'].includes(mode)) return;""",
-         """      if (!['static', 'ghost_4port'].includes(mode)) return;""",
+         """      if (!['off', 'static', 'ghost_4port', 'draytek_totp'].includes(mode)) return;""",
+         """      if (!['off', 'static', 'ghost_4port'].includes(mode)) return;""",
      )]),
     ('F18 markKnockDirty 不清空旧保存反馈',
      APP_JS, [(

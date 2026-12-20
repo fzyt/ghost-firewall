@@ -986,6 +986,8 @@ DEFAULT_CONFIG = {
     # 敲门协议：udp（默认）或 tcp。
     # 缺省/旧配置回落 udp —— 保持 OpenWrt 既有行为逐字节不变。
     "knock_protocol": "udp",
+    # 端口敲门总开关：缺省 True（兼容旧配置，渲染结果逐字节不变）。
+    "knock_enabled": True,
     # 白名单超时时间（秒），默认 5 小时
     "whitelist_timeout": 18000,
     # 手动加白名单的时效（秒），默认 10 分钟。
@@ -2125,6 +2127,9 @@ def validate_config(cfg):
         if _kp not in ('udp', 'tcp'):
             errs.append(f"knock_protocol 非法: {cfg.get('knock_protocol')!r}（只允许 udp / tcp）")
 
+    if 'knock_enabled' in cfg and not isinstance(cfg['knock_enabled'], bool):
+        errs.append(f"knock_enabled 必须是布尔值，当前为 {cfg['knock_enabled']!r}")
+
     # 平台标识：只认两个显式值。写成别的东西会让平台判定行为不可预期。
     if 'platform' in cfg:
         _plat = str(cfg.get('platform') or '').strip()
@@ -3066,6 +3071,8 @@ def config_to_variables(config):
         "KNOCK4_PORT": str(_safe_port(config.get("knock4_port", 4), 4)),
         # 敲门协议：只有 tcp 会切换规则，其它一律按 udp 处理。
         "KNOCK_PROTOCOL": _knock_protocol,
+        # 端口敲门总开关：仅显式 false 时关闭，旧配置/缺省保持开启。
+        "KNOCK_ENABLED": "false" if config.get("knock_enabled") is False else "true",
         # SPA 单包授权：渲染层据此在敲门跳转前插一行限速放行规则。
         # 端口非法时给空串 ⇒ 渲染层不注入（fail-closed，不生成坏规则）。
         "SPA_ENABLED": ("true" if spa_conf.get("enabled") else "false"),
@@ -3097,6 +3104,9 @@ def config_to_variables(config):
             str(p) for p in standalone_proxy.public_direct_tcp_ports(config)),
     }
     variables.update(totp_knock.get_render_variables(config))
+    if config.get("knock_enabled") is False:
+        # 关闭端口敲门时，即使 TOTP 配置残留 enabled=true 也不注入动态集合。
+        variables["TOTP_KNOCK_ENABLED"] = "false"
 
     # 服务器 SSH 直放规则（只有云服务器模板里有这个占位符；
     # OpenWrt 模板没有 ⇒ 那边完全不受影响）
@@ -3740,6 +3750,11 @@ def post_config():
 
         new_cfg = dict(old_cfg)
         new_cfg.update(incoming)
+        if new_cfg.get('knock_enabled') is False:
+            _tk = new_cfg.get('totp_knock')
+            _tk = dict(_tk) if isinstance(_tk, dict) else dict(totp_knock.DEFAULT_TOTP_KNOCK_CONFIG)
+            _tk['enabled'] = False
+            new_cfg['totp_knock'] = _tk
 
         # 字段白名单校验：会进 nft 规则的字段必须合法，
         # 否则可注入任意 nft 指令（如 whitelist_timeout="1s; delete table inet fw4; #"）
@@ -3777,6 +3792,12 @@ def post_config():
     except OSError as e:
         # 磁盘满 / 权限不足时 save_config 会抛出，不能让异常冒泡成 500 裸栈
         return jsonify({'success': False, 'message': f'配置保存失败: {e}'}), 500
+
+    if new_cfg.get('knock_enabled') is False:
+        try:
+            totp_knock.stop_rotator()
+        except Exception as e:
+            print(f'[WARN] 关闭端口敲门后停止 TOTP 轮换线程失败: {type(e).__name__}: {e}', flush=True)
 
     # LuCI 80/443 开关：只在**实际状态与期望不一致**时才动 nginx。
     #
@@ -17725,6 +17746,8 @@ def api_totp_knock_save_config():
 
     def _mutate(cur):
         cur['totp_knock'] = clean
+        if clean.get('enabled'):
+            cur['knock_enabled'] = True
         return cur
 
     try:
