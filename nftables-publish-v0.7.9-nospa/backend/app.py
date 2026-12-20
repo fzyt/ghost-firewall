@@ -1,5 +1,5 @@
 # Version: 0.7.9.1
-from flask import Flask, jsonify, request, send_from_directory, send_file, session
+from flask import Flask, jsonify, request, send_from_directory, send_file, session, g, has_request_context
 import os, subprocess, shutil, json, time, re, hmac, hashlib, base64, datetime, uuid, fcntl, io, zipfile, secrets, ssl, ipaddress, socket, threading, contextlib, sys
 from template_engine import (load_template, generate_rules, split_list_elem,
                              LIST_ELEM_MAX_TIMEOUT)
@@ -927,6 +927,11 @@ def _security_headers(resp):
     # 通用：禁止 MIME sniffing、限制 referrer
     resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
     resp.headers.setdefault('Referrer-Policy', 'same-origin')
+    # 任意成功写盘请求都回传最新 config_rev，前端据此自动同步，
+    # 避免独立模块保存后主配置页拿旧快照撞 409 CONFIG_STALE。
+    latest_rev = getattr(g, '_latest_config_rev', None)
+    if resp.status_code < 400 and latest_rev:
+        resp.headers['X-Config-Rev'] = latest_rev
     # 认证数据一律不缓存（P2-22）
     #
     # 面板的 API 返回的是**管理员数据**：整份防火墙配置（含第三方服务商
@@ -1431,6 +1436,16 @@ def _lock_depth():
     return getattr(_CONFIG_LOCK_LOCAL, 'depth', 0)
 
 
+def _record_config_rev(config):
+    """请求上下文内记录最新配置版本号，供 after_request 回传 X-Config-Rev。"""
+    if not has_request_context():
+        return
+    try:
+        g._latest_config_rev = _config_rev(config)
+    except Exception:
+        pass
+
+
 def update_config(mutator):
     """整段在写锁内完成「读 → 改 → 写」。
 
@@ -1467,6 +1482,7 @@ def update_config(mutator):
             return None
         # 内层 save_config 会发现本线程已持锁 ⇒ 复用同一个 fd，不再 flock。
         save_config(new_config)
+        _record_config_rev(new_config)
         return new_config
     finally:
         _CONFIG_LOCK_LOCAL.depth = 0
@@ -1594,6 +1610,7 @@ def save_config(config, _force=False):
             os.fsync(f.fileno())
         os.chmod(tmp_path, _CONFIG_FILE_MODE)
         os.replace(tmp_path, CONFIG_PATH)
+        _record_config_rev(config)
     finally:
         # 只释放**自己**打开的那把锁：复用的 fd 由外层 update_config 负责。
         if lock_owned:
@@ -3614,9 +3631,13 @@ def post_config():
     readonly_hits = []
     rp_hits = []
     standalone_hits = []
+    spa_hits = []
+    wg_hits = []
+    knock_notify_hits = []
 
     def _mutate(cfg):
         nonlocal old_cfg, risks, ignored, readonly_hits, rp_hits, standalone_hits
+        nonlocal spa_hits, wg_hits, knock_notify_hits
         old_cfg = cfg
         cur_rev = _config_rev(cfg)
         # ── 版本闸：两个分支都在**锁内**（2026-11-21 核实补）────────────
@@ -3677,6 +3698,29 @@ def post_config():
         if totp_hits:
             print(f'[WARN] /api/config 忽略了 TOTP 敲门字段 {totp_hits}'
                   f'（只能由 /api/totp-knock/* 修改）', flush=True)
+
+        # SPA / WireGuard / 敲门通知各自有独立写接口，主配置旧快照一律不收。
+        spa_hits = sorted(k for k in incoming if k in SPA_OWNED_CONFIG_KEYS)
+        for k in SPA_OWNED_CONFIG_KEYS:
+            incoming.pop(k, None)
+        if spa_hits:
+            print(f'[WARN] /api/config 忽略了 SPA 字段 {spa_hits}'
+                  f'（只能由 /api/spa/* 修改）', flush=True)
+
+        wg_hits = sorted(k for k in incoming if k in WG_OWNED_CONFIG_KEYS)
+        for k in WG_OWNED_CONFIG_KEYS:
+            incoming.pop(k, None)
+        if wg_hits:
+            print(f'[WARN] /api/config 忽略了 WireGuard 字段 {wg_hits}'
+                  f'（只能由 /api/wg/* 修改）', flush=True)
+
+        knock_notify_hits = sorted(
+            k for k in incoming if k in KNOCK_NOTIFY_OWNED_CONFIG_KEYS)
+        for k in KNOCK_NOTIFY_OWNED_CONFIG_KEYS:
+            incoming.pop(k, None)
+        if knock_notify_hits:
+            print(f'[WARN] /api/config 忽略了敲门通知字段 {knock_notify_hits}'
+                  f'（只能由 /api/knock-notify/* 修改）', flush=True)
 
         # 网关配置块不归这个端点管，原样剔除。
         #
@@ -3801,6 +3845,9 @@ def post_config():
                  'ignored_readonly_fields': readonly_hits,
                  'ignored_rp_fields': rp_hits,
                  'ignored_standalone_fields': standalone_hits,
+                 'ignored_spa_fields': spa_hits,
+                 'ignored_wg_fields': wg_hits,
+                 'ignored_knock_notify_fields': knock_notify_hits,
                  # 新版本号：前端必须换掉手里那份，否则连点两次保存
                  # 第二次会拿旧版本号撞上 CONFIG_STALE
                  'config_rev': _config_rev(new_cfg)},
@@ -4183,6 +4230,12 @@ def preview_rules_changes():
     for k in STANDALONE_PROXY_OWNED_CONFIG_KEYS:
         proposed.pop(k, None)
     for k in TOTP_KNOCK_OWNED_CONFIG_KEYS:
+        proposed.pop(k, None)
+    for k in SPA_OWNED_CONFIG_KEYS:
+        proposed.pop(k, None)
+    for k in WG_OWNED_CONFIG_KEYS:
+        proposed.pop(k, None)
+    for k in KNOCK_NOTIFY_OWNED_CONFIG_KEYS:
         proposed.pop(k, None)
     proposed.pop('config_rev', None)
     new_cfg.update(proposed)
@@ -12026,6 +12079,23 @@ STANDALONE_PROXY_OWNED_CONFIG_KEYS = frozenset({
 # /api/config 整份覆盖时必须剔除，防旧快照静默清空 TOTP 配置。
 TOTP_KNOCK_OWNED_CONFIG_KEYS = frozenset({
     'totp_knock',
+})
+
+# SPA 单包授权配置块由 /api/spa/* 独占。
+SPA_OWNED_CONFIG_KEYS = frozenset({
+    'spa',
+})
+
+# WireGuard 配置块实际存储键是 wg_vpn，由 /api/wg/* 独占；
+# 同时兼容历史/外部可能传入的 wg 别名，均不接收。
+WG_OWNED_CONFIG_KEYS = frozenset({
+    'wg_vpn',
+    'wg',
+})
+
+# 敲门成功通知配置块由 /api/knock-notify/* 独占。
+KNOCK_NOTIFY_OWNED_CONFIG_KEYS = frozenset({
+    'knock_notify',
 })
 
 # /api/config 的 GET 为了让前端显示「实际状态」会多给这几个键，而前端把整个

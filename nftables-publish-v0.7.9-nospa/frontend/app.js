@@ -15,6 +15,35 @@ const LOG_LEVELS = [
   { key: 'debug',   label: '调试', cls: 'bg-gray-100 text-gray-600' },
 ];
 
+// 主配置页按区块隔离提交：每个按钮只提交自己页面的字段，
+// 其余字段以 savedConfig 为底，避免把其他页未保存草稿一起带上去。
+const CONFIG_SCOPE_KEYS = {
+  network: ['wan_if_mode', 'wan_if', 'router_ip4', 'router_ip6'],
+  knock: ['knock1_port', 'knock2_port', 'knock3_port', 'knock4_port',
+          'knock_protocol', 'whitelist_timeout'],
+  forward: ['forward_rules'],
+  security: ['access_mode', 'trusted_ip4', 'trusted_ip6',
+             'lan_allowed_ports', 'luci_enabled', 'server_ssh_open',
+             'server_ssh_port'],
+  log: ['ipv6_wan_lan_log', 'wan_drop_log', 'lan_drop_log', 'forward_log',
+        'whitelist_access_log'],
+  foreign: ['china_ip_block', 'foreign_scan_log'],
+  dns: ['dns_lan_resolver_enabled', 'dns_lan_servers', 'dns_lan_log',
+        'dns_hijack_mode', 'dns_hijack_target'],
+};
+
+// 响应头 X-Config-Rev 自动同步：独立 fetch 分支与 api.request 共用。
+function syncConfigRevFromResp(resp) {
+  const rev = resp && resp.headers && typeof resp.headers.get === 'function'
+    ? resp.headers.get('X-Config-Rev') : null;
+  if (!rev) return;
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function'
+      && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('config-rev-updated',
+      { detail: { config_rev: rev } }));
+  }
+}
+
 function app() {
   return {
     logLevels: LOG_LEVELS,
@@ -109,6 +138,8 @@ function app() {
       { id: 'intro', label: '功能介绍', icon: '📖' },
     ],
     config: {},
+    savedConfig: null,
+    _onConfigRevUpdated: null,
     logdConfig: {
       log_ip: '',
       log_port: '514',
@@ -323,6 +354,7 @@ function app() {
       risks: [],     // [{level, message}]
       newRulesText: '',
       pendingConfig: null,  // 用户确认后要提交的 config
+      pendingScope: '',     // 本次保存所属页面区块
     },
 
     // 网络配置（OpenWrt /etc/config/network）
@@ -590,6 +622,15 @@ function app() {
       window.addEventListener('auth-needs-setup', () => {
         this.auth.loginMode = 'setup';
       });
+      // 任意成功写盘响应都会带 X-Config-Rev，api.request 派发事件，
+      // 这里同步最新版本号，避免后续保存仍拿旧 rev 撞 409 CONFIG_STALE。
+      this._onConfigRevUpdated = (ev) => {
+        const rev = ev && ev.detail && ev.detail.config_rev;
+        if (!rev) return;
+        if (this.config) this.config.config_rev = rev;
+        if (this.savedConfig) this.savedConfig.config_rev = rev;
+      };
+      window.addEventListener('config-rev-updated', this._onConfigRevUpdated);
 
       // 第一步：检查认证状态。未登录时不加载任何业务数据
       await this.checkAuth();
@@ -745,6 +786,7 @@ function app() {
     // 每次登出都要重填一遍。
     clearSensitiveState() {
       this.config = {};
+      this.savedConfig = null;
       this.rp = { rules: [], certificates: [], settings: {} };
       if (this.sp) {
         this.sp = { rules: [], certificates: [], gateway_port: 8443, loading: false };
@@ -943,6 +985,7 @@ function app() {
         if (wt % 3600 === 0) { this.whitelistTimeoutValue = wt / 3600; this.whitelistTimeoutUnit = 'h'; }
         else if (wt % 60 === 0) { this.whitelistTimeoutValue = wt / 60; this.whitelistTimeoutUnit = 'm'; }
         else { this.whitelistTimeoutValue = wt; this.whitelistTimeoutUnit = 's'; }
+        this.savedConfig = JSON.parse(JSON.stringify(this.config));
       } catch (e) {
         this.showToast('加载配置失败: ' + e.message, 'error');
         this.config = this.config || {};
@@ -961,17 +1004,35 @@ function app() {
       }
     },
 
-    async saveConfig() {
+    async saveConfig(scope = '') {
       const multipliers = { s: 1, m: 60, h: 3600 };
-      const timeoutSeconds = this.whitelistTimeoutValue * (multipliers[this.whitelistTimeoutUnit] || 1);
-      if (timeoutSeconds <= 0) {
-        this.showToast('超时时间必须大于0', 'error');
-        return;
+      if (!scope || scope === 'knock') {
+        const timeoutSeconds = this.whitelistTimeoutValue * (multipliers[this.whitelistTimeoutUnit] || 1);
+        if (timeoutSeconds <= 0) {
+          this.showToast('超时时间必须大于0', 'error');
+          return;
+        }
+        this.config.whitelist_timeout = timeoutSeconds;
       }
-      this.config.whitelist_timeout = timeoutSeconds;
+
+      // 按页隔离提交：只把当前 scope 字段叠到 savedConfig 之上，
+      // 其他页未保存草稿既不提交也不被覆盖。
+      let proposed;
+      if (scope && this.savedConfig && CONFIG_SCOPE_KEYS[scope]) {
+        proposed = JSON.parse(JSON.stringify(this.savedConfig));
+        for (const k of CONFIG_SCOPE_KEYS[scope]) {
+          if (Object.prototype.hasOwnProperty.call(this.config, k)) {
+            proposed[k] = JSON.parse(JSON.stringify(this.config[k]));
+          }
+        }
+        proposed.config_rev = this.config.config_rev;
+      } else {
+        proposed = { ...this.config };
+      }
 
       // dry-run：先调 preview-changes 看 diff + 风险
-      this.diffModal.pendingConfig = { ...this.config };
+      this.diffModal.pendingConfig = proposed;
+      this.diffModal.pendingScope = scope || '';
       this.diffModal.loading = true;
       this.diffModal.show = true;
       this.diffModal.diff = null;
@@ -979,7 +1040,7 @@ function app() {
       this.diffModal.newRulesText = '';
       try {
         const resp = await api.post('/api/rules/preview-changes',
-          { proposed: this.config });
+          { proposed });
         // 必须再剥一层 data：后端返回 {success, data:{diff,risks,new_rules_text}}，
         // 而 api.request 只解构掉 success/message，剩给调用方的是 {data:{...}}。
         // 之前这里直接读 data.diff —— 恒为 undefined，于是弹窗六个区块
@@ -995,6 +1056,7 @@ function app() {
         this.diffModal.newRulesText = data.new_rules_text || '';
       } catch (e) {
         this.diffModal.show = false;
+        this.diffModal.pendingScope = '';
         this.showToast('预览失败: ' + e.message, 'error');
         return;
       } finally {
@@ -1003,8 +1065,52 @@ function app() {
       // 弹窗打开，等用户点"确认保存"或"取消"
     },
 
+    isScopeDirty(scope) {
+      if (!scope || !this.savedConfig || !CONFIG_SCOPE_KEYS[scope]) return false;
+      for (const k of CONFIG_SCOPE_KEYS[scope]) {
+        if (scope === 'knock' && k === 'whitelist_timeout') continue;
+        const cur = this.config ? this.config[k] : undefined;
+        if (JSON.stringify(cur) !== JSON.stringify(this.savedConfig[k])) return true;
+      }
+      if (scope === 'knock') {
+        const multipliers = { s: 1, m: 60, h: 3600 };
+        const cur = Number(this.whitelistTimeoutValue)
+          * (multipliers[this.whitelistTimeoutUnit] || 1);
+        if (JSON.stringify(cur) !== JSON.stringify(this.savedConfig.whitelist_timeout)) {
+          return true;
+        }
+      }
+      return false;
+    },
+
+    resetScopeConfig(scope) {
+      if (!scope || !this.savedConfig || !CONFIG_SCOPE_KEYS[scope]) return;
+      for (const k of CONFIG_SCOPE_KEYS[scope]) {
+        if (scope === 'knock' && k === 'whitelist_timeout') continue;
+        if (Object.prototype.hasOwnProperty.call(this.savedConfig, k)) {
+          this.config[k] = JSON.parse(JSON.stringify(this.savedConfig[k]));
+        }
+      }
+      if (scope === 'knock') {
+        const wt = this.savedConfig.whitelist_timeout || 18000;
+        if (wt % 3600 === 0) {
+          this.whitelistTimeoutValue = wt / 3600;
+          this.whitelistTimeoutUnit = 'h';
+        } else if (wt % 60 === 0) {
+          this.whitelistTimeoutValue = wt / 60;
+          this.whitelistTimeoutUnit = 'm';
+        } else {
+          this.whitelistTimeoutValue = wt;
+          this.whitelistTimeoutUnit = 's';
+        }
+        this.config.whitelist_timeout = wt;
+        this.knockDirty = false;
+      }
+    },
+
     async confirmSaveConfig() {
       const cfg = this.diffModal.pendingConfig;
+      const pendingScope = this.diffModal.pendingScope || '';
       if (!cfg) return;
       this.saving = true;
       try {
@@ -1014,11 +1120,25 @@ function app() {
         this.showToast('配置已保存', 'success');
         this.diffModal.show = false;
         this.diffModal.pendingConfig = null;
+        this.diffModal.pendingScope = '';
         // 保存成功后必须换掉手里那份版本号 ——
         // 这次保存已经改过磁盘上的配置了，还拿旧版本号的话，
         // 连点两次保存第二次就会撞上 409 CONFIG_STALE。
         const rdata = (resp && resp.data) || {};
         if (rdata.config_rev) this.config.config_rev = rdata.config_rev;
+        if (this.savedConfig) {
+          if (pendingScope && CONFIG_SCOPE_KEYS[pendingScope]) {
+            for (const k of CONFIG_SCOPE_KEYS[pendingScope]) {
+              if (Object.prototype.hasOwnProperty.call(cfg, k)) {
+                this.savedConfig[k] = JSON.parse(JSON.stringify(cfg[k]));
+              }
+            }
+            if (rdata.config_rev) this.savedConfig.config_rev = rdata.config_rev;
+          } else {
+            this.savedConfig = JSON.parse(JSON.stringify(this.config));
+            if (rdata.config_rev) this.savedConfig.config_rev = rdata.config_rev;
+          }
+        }
         // 如果保存路径检测到非 critical 风险，前端可选择提示（暂只用 toast 兜底）
         const risks = rdata.risks || [];
         if (risks.length > 0) {
@@ -1028,7 +1148,9 @@ function app() {
           }
         }
         await this.loadWanDetect();
-        await this.afterKnockStaticSaved();
+        if (!pendingScope || pendingScope === 'knock') {
+          await this.afterKnockStaticSaved();
+        }
       } catch (e) {
         // 后端 409 CONFIG_REV_REQUIRED（2026-11-05 P1-24 起强制要求版本号）：
         // 请求里没带 config_rev —— 通常意味着这次保存用的不是从
@@ -1039,6 +1161,7 @@ function app() {
         if (e.code === 'CONFIG_REV_REQUIRED') {
           this.diffModal.show = false;
           this.diffModal.pendingConfig = null;
+          this.diffModal.pendingScope = '';
           this.showToast('本次保存缺少配置版本号，已被拒绝', 'error');
           if (confirm('本次保存缺少配置版本号（config_rev），后端已经拒绝。\n' +
                       '通常是因为配置没能正常加载，或这份请求不是基于最新快照。\n\n' +
@@ -1057,9 +1180,9 @@ function app() {
         if (e.code === 'CONFIG_STALE') {
           this.diffModal.show = false;
           this.diffModal.pendingConfig = null;
-          this.showToast('配置已被其他操作修改，本次保存已拒绝', 'error');
-          if (confirm('配置在你打开页面之后被改过（比如在反代页加过规则，或换了设备操作）。\n' +
-                      '继续保存会覆盖掉那些改动，后端已经拒绝。\n\n' +
+          this.diffModal.pendingScope = '';
+          this.showToast('配置已被另一台设备或其他浏览器标签页修改，为避免覆盖对方改动，本次保存未提交', 'error');
+          if (confirm('配置已被另一台设备或其他浏览器标签页修改，为避免覆盖对方改动，本次保存未提交。\n\n' +
                       '是否重新加载最新配置？\n（当前页面上未保存的修改会丢失）')) {
             await this.loadConfig();
           }
@@ -1074,11 +1197,29 @@ function app() {
           }
           // 用户再次确认，重试
           try {
-            await api.post('/api/config', { ...cfg, confirm: true });
+            const retryResp = await api.post('/api/config', { ...cfg, confirm: true });
             this.showToast('配置已保存', 'success');
             this.diffModal.show = false;
             this.diffModal.pendingConfig = null;
-            await this.afterKnockStaticSaved();
+            this.diffModal.pendingScope = '';
+            const rd2 = (retryResp && retryResp.data) || {};
+            if (rd2.config_rev) this.config.config_rev = rd2.config_rev;
+            if (this.savedConfig) {
+              if (pendingScope && CONFIG_SCOPE_KEYS[pendingScope]) {
+                for (const k of CONFIG_SCOPE_KEYS[pendingScope]) {
+                  if (Object.prototype.hasOwnProperty.call(cfg, k)) {
+                    this.savedConfig[k] = JSON.parse(JSON.stringify(cfg[k]));
+                  }
+                }
+                if (rd2.config_rev) this.savedConfig.config_rev = rd2.config_rev;
+              } else {
+                this.savedConfig = JSON.parse(JSON.stringify(this.config));
+                if (rd2.config_rev) this.savedConfig.config_rev = rd2.config_rev;
+              }
+            }
+            if (!pendingScope || pendingScope === 'knock') {
+              await this.afterKnockStaticSaved();
+            }
           } catch (e2) {
             this.showToast('保存失败: ' + e2.message, 'error');
           }
@@ -1093,6 +1234,7 @@ function app() {
     cancelSaveConfig() {
       this.diffModal.show = false;
       this.diffModal.pendingConfig = null;
+      this.diffModal.pendingScope = '';
       this.diffModal.diff = null;
       this.diffModal.risks = [];
       this.showToast('已取消保存', 'info');
@@ -1240,7 +1382,7 @@ function app() {
         return;
       }
       this.config.wan_if = this.wanDetect.wan_if;
-      await this.saveConfig();
+      await this.saveConfig('network');
     },
 
     async loadLanMembers() {
@@ -4236,6 +4378,7 @@ function app() {
         const resp = await fetch('/api/reverse-proxy/certificates/upload', { method: 'POST', body: fd });
         const json = await resp.json();
         if (json.success === false) throw new Error(json.message || '上传失败');
+        syncConfigRevFromResp(resp);
         // 后端会在同 domain 已有 manual 证书时自动复用 id，replaced=true 表示"原地续期"
         const replaced = json.data && json.data.replaced === true;
         this.showToast(replaced ? '已替换同域名旧证书（引用关系保留）' : '证书上传成功', 'success');
@@ -4419,6 +4562,7 @@ function app() {
           + this.rpReuploadTarget.id + '/reupload', { method: 'POST', body: fd });
         const json = await resp.json();
         if (json.success === false) throw new Error(json.message || '重新上传失败');
+        syncConfigRevFromResp(resp);
         this.showToast((json.data && json.data.message) || '证书已更新', 'success');
         this.rpReuploadTarget = null;
         this.rpReuploadCertFile = null;
@@ -4764,6 +4908,8 @@ const api = {
       const err = new Error('网络请求失败: ' + (e.message || e));
       throw err;
     }
+    // 成功写盘响应会带 X-Config-Rev，自动派发事件同步版本号
+    syncConfigRevFromResp(resp);
 
     // 401 未登录：派发全局事件，前端 Alpine 监听后跳登录页
     if (resp.status === 401) {

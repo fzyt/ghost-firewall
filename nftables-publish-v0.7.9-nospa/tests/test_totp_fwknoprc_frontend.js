@@ -133,7 +133,7 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       knockBlock.includes('x-model.number="config.knock1_port"')
       && knockBlock.includes('x-model.number="config.knock4_port"')
       && knockBlock.includes('x-model="config.knock_protocol"')
-      && knockBlock.includes('@click="saveConfig()"')
+      && knockBlock.includes('@click="saveConfig(\'knock\')"')
       && knockBlock.includes('自动关闭 TOTP 动态敲门'));
     ok('动态面板含轮换周期/窗口/端口范围/服务器/协议字段',
       knockBlock.includes('x-model.number="totpKnock.period"')

@@ -895,10 +895,13 @@
             <span x-text="networkRestarting ? '重启中...' : '重启网络'"></span>
           </button>
           <div class="flex items-center gap-2">
-            <button @click="saveConfig()" :disabled="saving"
+            <button @click="saveConfig('network')" :disabled="saving"
               class="px-5 py-2 border border-black rounded text-sm hover:bg-gray-50 disabled:opacity-50">
               保存防火墙配置
             </button>
+            <span x-show="isScopeDirty('network')" class="text-xs text-amber-600">有未保存改动</span>
+            <button type="button" x-show="isScopeDirty('network')" @click="resetScopeConfig('network')"
+              class="px-3 py-1.5 border border-amber-400 text-amber-700 rounded text-xs hover:bg-amber-50">撤销本页改动</button>
           </div>
         </div>
       </div>
@@ -1016,11 +1019,13 @@
               </select>
             </div>
             <div class="flex items-center gap-3 flex-wrap pt-1">
-              <button @click="saveConfig()" :disabled="saving"
+              <button @click="saveConfig('knock')" :disabled="saving"
                 class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
                 <span x-text="saving ? '保存中...' : '保存配置'"></span>
               </button>
-              <span x-show="knockDirty" class="text-xs text-amber-600">有未保存改动</span>
+              <span x-show="knockDirty || isScopeDirty('knock')" class="text-xs text-amber-600">有未保存改动</span>
+              <button type="button" x-show="knockDirty || isScopeDirty('knock')" @click="resetScopeConfig('knock')"
+                class="px-3 py-1.5 border border-amber-400 text-amber-700 rounded text-xs hover:bg-amber-50">撤销本页改动</button>
               <span x-show="knockMessage" class="text-xs text-green-700" x-text="knockMessage"></span>
             </div>
             <p class="text-xs text-gray-500">保存固定 4 端口配置时会自动关闭 TOTP 动态敲门；保存后请到「防火墙规则」页点击「应用规则」使其生效。</p>
@@ -1676,10 +1681,13 @@
             class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 transition-colors">
             添加端口转发规则
           </button>
-          <button @click="saveConfig()" :disabled="saving"
+          <button @click="saveConfig('forward')" :disabled="saving"
             class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
             <span x-text="saving ? '保存中...' : '保存配置'"></span>
           </button>
+          <span x-show="isScopeDirty('forward')" class="text-xs text-amber-600">有未保存改动</span>
+          <button type="button" x-show="isScopeDirty('forward')" @click="resetScopeConfig('forward')"
+            class="px-3 py-1.5 border border-amber-400 text-amber-700 rounded text-xs hover:bg-amber-50">撤销本页改动</button>
         </div>
       </div>
 
@@ -1785,9 +1793,12 @@
             <p class="text-xs text-gray-400 mt-1">端口留空或填 0 时不直放 —— 仅允许敲门/白名单访问 SSH。</p>
           </div>
         </div>
-        <button @click="config.access_mode === 'trusted' && !confirm('⚠️ 保存后，只有信任IP（' + (config.trusted_ip4 || config.trusted_ip6 || '未设置') + '）可以访问此管理页面，其他设备将被拒绝访问。确定继续？') ? null : saveConfig()" :disabled="saving"          class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+        <button @click="config.access_mode === 'trusted' && !confirm('保存后，只有信任IP（' + (config.trusted_ip4 || config.trusted_ip6 || '未设置') + '）可以访问此管理页面，其他设备将被拒绝访问。确定继续？') ? null : saveConfig('security')" :disabled="saving"          class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
           <span x-text="saving ? '保存中...' : '保存配置'"></span>
         </button>
+        <span x-show="isScopeDirty('security')" class="text-xs text-amber-600 ml-3">有未保存改动</span>
+        <button type="button" x-show="isScopeDirty('security')" @click="resetScopeConfig('security')"
+          class="ml-2 px-3 py-1.5 border border-amber-400 text-amber-700 rounded text-xs hover:bg-amber-50">撤销本页改动</button>
       </div>
 
       <!-- ========== 日志开关 ========== -->
@@ -1858,10 +1869,13 @@
             </button>
           </div>
         </div>
-        <button @click="saveConfig()" :disabled="saving"
+        <button @click="saveConfig('log')" :disabled="saving"
           class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
           <span x-text="saving ? '保存中...' : '保存配置'"></span>
         </button>
+        <span x-show="isScopeDirty('log')" class="text-xs text-amber-600 ml-3">有未保存改动</span>
+        <button type="button" x-show="isScopeDirty('log')" @click="resetScopeConfig('log')"
+          class="ml-2 px-3 py-1.5 border border-amber-400 text-amber-700 rounded text-xs hover:bg-amber-50">撤销本页改动</button>
         <!-- 日志远程转发 -->
         <div class="border-t pt-6 mt-6">
           <h2 class="text-lg font-semibold mb-4">日志缓冲与远程转发 (logd)</h2>
@@ -1987,10 +2001,13 @@
             </button>
           </div>
         </div>
-        <button @click="saveConfig()" :disabled="saving"
+        <button @click="saveConfig('foreign')" :disabled="saving"
           class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
           <span x-text="saving ? '保存中...' : '保存配置'"></span>
         </button>
+        <span x-show="isScopeDirty('foreign')" class="text-xs text-amber-600 ml-3">有未保存改动</span>
+        <button type="button" x-show="isScopeDirty('foreign')" @click="resetScopeConfig('foreign')"
+          class="ml-2 px-3 py-1.5 border border-amber-400 text-amber-700 rounded text-xs hover:bg-amber-50">撤销本页改动</button>
 
       </div>
 
@@ -2241,10 +2258,13 @@
           </div>
         </div>
 
-        <button @click="saveConfig()" :disabled="saving"
+        <button @click="saveConfig('dns')" :disabled="saving"
           class="px-5 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
           <span x-text="saving ? '保存中...' : '保存防火墙 DNS 策略'"></span>
         </button>
+        <span x-show="isScopeDirty('dns')" class="text-xs text-amber-600 ml-3">有未保存改动</span>
+        <button type="button" x-show="isScopeDirty('dns')" @click="resetScopeConfig('dns')"
+          class="ml-2 px-3 py-1.5 border border-amber-400 text-amber-700 rounded text-xs hover:bg-amber-50">撤销本页改动</button>
       </div>
 
       <!-- ========== DDNS ========== -->
