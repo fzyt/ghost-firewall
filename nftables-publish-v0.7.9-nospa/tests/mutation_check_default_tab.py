@@ -230,22 +230,14 @@ MUTATIONS = [
     #
     # ⇒ 新锚点锚的是「防火墙状态 + 后面那段注释 + 系统信息」这一整块，
     #    而不是「两项相邻」这种偶然的排版。排版一变就会脱节。
-    ('M9  防火墙状态被挪回原来的第 11 位（导航第一项不再是它）',
+    ('M9  防火墙状态被挪回非第一位（导航第一项不再是它）',
      APP_JS,
-     [("""      { id: 'firewall-status', label: '防火墙状态', icon: '🛡️' },
-      // 「系统信息」紧跟在「防火墙状态」后面 ——
-      // 两者都是「看一眼设备现在怎么样」的状态页，不是配置项。
-      // 排在一起是因为用户排查时的顺序就是：设备本身 → 防火墙状态。
-      { id: 'system-info', label: '系统信息', icon: 'ℹ️' },""",
-       """      // 「系统信息」紧跟在「防火墙状态」后面 ——
-      // 两者都是「看一眼设备现在怎么样」的状态页，不是配置项。
-      // 排在一起是因为用户排查时的顺序就是：设备本身 → 防火墙状态。
-      { id: 'system-info', label: '系统信息', icon: 'ℹ️' },"""),
-      ("""      { id: 'firewall', label: '防火墙规则' },
-      { id: 'lists', label: '名单管理', icon: '📋' },""",
-       """      { id: 'firewall', label: '防火墙规则' },
-      { id: 'firewall-status', label: '防火墙状态', icon: '🛡️' },
-      { id: 'lists', label: '名单管理', icon: '📋' },""")]),
+     [("""      { id: 'firewall-status', label: '防火墙状态', group: '状态与监控' },
+      { id: 'system-info', label: '系统信息', group: '状态与监控' },""",
+       """      { id: 'system-info', label: '系统信息', group: '状态与监控' },"""),
+      ("""      { id: 'firewall', label: '防火墙规则', group: '防火墙与策略' },""",
+       """      { id: 'firewall', label: '防火墙规则', group: '防火墙与策略' },
+      { id: 'firewall-status', label: '防火墙状态', group: '状态与监控' },""")]),
 ]
 
 

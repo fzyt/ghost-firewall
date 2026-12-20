@@ -226,12 +226,15 @@ function runner(name, env = {}) {
     && wgHtml.includes('@click="deleteWgPeer(peer)"'));
 
   sec('4. 导航、登录加载与锚点');
-  check('navItems 包含 wg-vpn 且不加 openwrtOnly',
-    /\{\s*id: 'wg-vpn', label: 'WireGuard VPN' \},/.test(APP_JS));
-  const portsPos = APP_JS.indexOf("{ id: 'ports'");
+  const wgLine = APP_JS.split('\n').find(l => l.includes("{ id: 'wg-vpn'"));
+  check('navItems 包含 wg-vpn、属远程接入组且不加 openwrtOnly',
+    !!wgLine && /label: 'WireGuard VPN'/.test(wgLine)
+    && /group: '远程接入'/.test(wgLine) && !/openwrtOnly/.test(wgLine));
+  const knockPos = APP_JS.indexOf("{ id: 'knock'");
   const wgPos = APP_JS.indexOf("{ id: 'wg-vpn'");
-  const trustPos = APP_JS.indexOf("{ id: 'trust'");
-  check('wg-vpn 位于 ports 之后、trust 之前', portsPos > 0 && wgPos > portsPos && wgPos < trustPos);
+  const rpPos = APP_JS.indexOf("{ id: 'reverse-proxy'");
+  check('wg-vpn 位于远程接入组内 knock 之后、对外服务 reverse-proxy 之前',
+    knockPos > 0 && wgPos > knockPos && rpPos > wgPos);
   const navIds = [...APP_JS.matchAll(/\{\s*id:\s*'([^']+)',\s*label:\s*'([^']+)'/g)].map(m => m[1]);
   check('导航前两项仍为 firewall-status / system-info',
     navIds[0] === 'firewall-status' && navIds[1] === 'system-info',

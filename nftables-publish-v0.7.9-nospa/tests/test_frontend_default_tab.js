@@ -161,8 +161,24 @@ function evalXShow(expr, ctx) {
   const DEFAULT_NAV = navMatch ? navMatch[1] : '';
   check('默认页是 firewall-status', DEFAULT_NAV === 'firewall-status', '实际=' + DEFAULT_NAV);
 
-  const navIds = [...APP_JS.matchAll(/\{\s*id:\s*'([^']+)',\s*label:\s*'([^']+)'/g)]
-    .map(m => ({ id: m[1], label: m[2] }));
+  // 解析 navItems：id/label 之外还读出分组的 group 与 openwrtOnly。
+  const navBlockMatch = /navItems:\s*\[([\s\S]*?)\n    \],/.exec(APP_JS);
+  check('能从 app.js 里读出 navItems 定义', navBlockMatch !== null);
+  const navIds = [];
+  if (navBlockMatch) {
+    const itemRe = /\{\s*id:\s*'([^']+)',\s*label:\s*'([^']+)'([^}]*)\}/g;
+    let m;
+    while ((m = itemRe.exec(navBlockMatch[1])) !== null) {
+      const tail = m[3] || '';
+      const gm = /group:\s*'([^']+)'/.exec(tail);
+      navIds.push({
+        id: m[1],
+        label: m[2],
+        group: gm ? gm[1] : '',
+        openwrtOnly: /openwrtOnly:\s*true/.test(tail),
+      });
+    }
+  }
   check('navItems 里有 firewall-status', navIds.some(i => i.id === 'firewall-status'));
   check('firewall-status 的标签文案是「防火墙状态」',
     (navIds.find(i => i.id === 'firewall-status') || {}).label === '防火墙状态');
@@ -177,28 +193,137 @@ function evalXShow(expr, ctx) {
   check('防火墙状态排在导航第一位',
     navIds[0] && navIds[0].id === 'firewall-status',
     '第一项=' + (navIds[0] ? navIds[0].id : '无'));
-  // 「网络接口」必须是**第一个配置项**。
-  //
-  // ⚠️ 不能写成「排在第二项」—— 那是把「状态页的个数」写死了。
-  // 2026-11-08 加了「系统信息」这个状态页（排在防火墙状态之后），
-  // 原来那条断言就红了 —— 但配置项之间的次序其实一点没乱。
-  // ⇒ 改成「在配置项序列里排第一」，意图不变，且不再受状态页增减影响。
-  //
-  // 怎么区分「状态页」和「配置项」？本项目的分法是：
-  //   · 状态页：firewall-status / system-info —— 只读展示
-  //   · 配置页：其余 —— 用户能改配置
-  const STATUS_PAGE_IDS = ['firewall-status', 'system-info'];
-  const configIds = navIds
-    .map(i => i.id)
-    .filter(id => !STATUS_PAGE_IDS.includes(id));
-  check('网络接口是第一个配置项（配置项之间的次序没被打乱）',
-    configIds[0] === 'network',
-    '配置项序列=' + configIds.join(', '));
+  check('系统信息排在导航第二位',
+    navIds[1] && navIds[1].id === 'system-info',
+    '第二项=' + (navIds[1] ? navIds[1].id : '无'));
+
+  // 左侧导航按 5 分组整理（2026-12-18）：保留 17 项原有 id/label/openwrtOnly。
+  const EXPECTED_GROUPS = [
+    ['状态与监控', ['firewall-status', 'system-info', 'syslog', 'visitors']],
+    ['远程接入', ['knock', 'wg-vpn']],
+    ['对外服务', ['reverse-proxy', 'ports']],
+    ['防火墙与策略', ['firewall', 'lists', 'trust', 'foreign', 'logs']],
+    ['网络与基础', ['network', 'dns-lan', 'ddns', 'intro']],
+  ];
+  const EXPECTED_ITEMS = {
+    'firewall-status': ['防火墙状态', false],
+    'system-info': ['系统信息', false],
+    syslog: ['系统日志', false],
+    visitors: ['访客', false],
+    knock: ['端口敲门', false],
+    'wg-vpn': ['WireGuard VPN', false],
+    'reverse-proxy': ['反代管理', false],
+    ports: ['端口转发', true],
+    firewall: ['防火墙规则', false],
+    lists: ['名单管理', false],
+    trust: ['信任IP', false],
+    foreign: ['国外IP拦截', false],
+    logs: ['日志开关', false],
+    network: ['网络接口', true],
+    'dns-lan': ['DNS 设置', true],
+    ddns: ['DDNS', false],
+    intro: ['功能介绍', false],
+  };
+  const flatExpected = EXPECTED_GROUPS.flatMap(([g, ids]) => ids.map(id => ({ id, group: g })));
+  check('导航共 17 项且按 5 组顺序排列',
+    navIds.length === 17
+    && navIds.every((it, i) => flatExpected[i]
+      && it.id === flatExpected[i].id && it.group === flatExpected[i].group)
+    && new Set(navIds.map(i => i.id)).size === navIds.length,
+    '实际=' + navIds.map(i => i.group + ':' + i.id).join(' | '));
+  check('17 项原有 label 与 openwrtOnly 标记全部保留',
+    navIds.every(it => EXPECTED_ITEMS[it.id]
+      && it.label === EXPECTED_ITEMS[it.id][0]
+      && it.openwrtOnly === EXPECTED_ITEMS[it.id][1]),
+    navIds.filter(it => !EXPECTED_ITEMS[it.id]
+      || it.label !== EXPECTED_ITEMS[it.id][0]
+      || it.openwrtOnly !== EXPECTED_ITEMS[it.id][1]).map(it => it.id).join(', '));
   check('导航项没有重复',
     new Set(navIds.map(i => i.id)).size === navIds.length,
     '共 ' + navIds.length + ' 项');
   check('防火墙状态在导航里只出现一次',
     navIds.filter(i => i.id === 'firewall-status').length === 1);
+
+  // shouldShowNavGroup 真求值：仅当本项是该组第一条「当前平台可见」项时返回 true。
+  const groupBody = extractMethod(APP_JS, 'shouldShowNavGroup',
+    'shouldShowNavGroup\\s*\\([^)]*\\)\\s*\\{');
+  check('能从 app.js 里抽出 shouldShowNavGroup 方法体', groupBody !== null);
+  if (groupBody !== null) {
+    const groupFn = new Function('return function(item, idx) {' + groupBody + '};')();
+    const makeSt = (platform) => ({
+      navItems: navIds.map(it => ({ ...it })),
+      platform,
+      isLinuxServer() { return this.platform === 'linux_server'; },
+    });
+    for (const platform of ['openwrt', 'linux_server']) {
+      const st = makeSt(platform);
+      const visible = navIds
+        .map((it, idx) => ({ it, idx, show: !it.openwrtOnly || platform !== 'linux_server' }))
+        .filter(x => x.show);
+      const headerItems = visible
+        .filter(x => groupFn.call(st, x.it, x.idx))
+        .map(x => x.it.group);
+      const expectedGroups = EXPECTED_GROUPS
+        .filter(([g, ids]) => ids.some(id => {
+          const it = navIds.find(n => n.id === id);
+          return !it.openwrtOnly || platform !== 'linux_server';
+        }))
+        .map(([g]) => g);
+      check(platform + ' 每个可见分组只出现一次标题且无遗漏',
+        headerItems.length === expectedGroups.length
+        && headerItems.every((g, i) => g === expectedGroups[i]),
+        '实际标题=' + headerItems.join(','));
+      const firstVisibleInGroup = new Map();
+      for (const x of visible) {
+        if (!firstVisibleInGroup.has(x.it.group)) firstVisibleInGroup.set(x.it.group, x.idx);
+      }
+      check(platform + ' 分组标题只落在每组第一条可见项上',
+        navIds.every((it, idx) => {
+          const visibleNow = !it.openwrtOnly || platform !== 'linux_server';
+          const expected = visibleNow && firstVisibleInGroup.get(it.group) === idx;
+          return groupFn.call(st, it, idx) === expected;
+        }));
+    }
+    const stLinux = makeSt('linux_server');
+    const portsIdx = navIds.findIndex(i => i.id === 'ports');
+    const networkIdx = navIds.findIndex(i => i.id === 'network');
+    const ddnsIdx = navIds.findIndex(i => i.id === 'ddns');
+    check('linux_server 隐藏 openwrtOnly 项后组标题不落在隐藏项上',
+      groupFn.call(stLinux, navIds[portsIdx], portsIdx) === false
+      && groupFn.call(stLinux, navIds[networkIdx], networkIdx) === false
+      && groupFn.call(stLinux, navIds[ddnsIdx], ddnsIdx) === true);
+  }
+
+  /* ───────────────────────────────────────────────────────────── */
+  sec('1b. 左侧导航分组模板与防火墙状态页区块顺序');
+
+  check('导航模板按 (item, idx) 渲染并在组首插入分组标题',
+    /x-for="\(item, idx\) in navItems"/.test(INDEX_HTML)
+    && /x-if="shouldShowNavGroup\(item, idx\)"/.test(INDEX_HTML)
+    && /class="nf-nav__group"\s+x-text="item\.group"/.test(INDEX_HTML));
+
+  const pageStart = INDEX_HTML.indexOf('<!-- ========== 防火墙状态 ========== -->');
+  const pageEnd = INDEX_HTML.indexOf('<!-- ========== WireGuard VPN ========== -->', pageStart);
+  const fwPage = pageStart >= 0 && pageEnd > pageStart
+    ? INDEX_HTML.slice(pageStart, pageEnd) : '';
+  check('能从 index.html 里抽出防火墙状态页区块', fwPage.length > 0);
+  if (fwPage.length > 0) {
+    const pos = (s) => fwPage.indexOf(s);
+    const pConn = pos('当前连接（已建立的对端地址）');
+    const pWgOnline = pos('WireGuard VPN 在线设备');
+    const pHealth = pos('规则集健康');
+    const pWatch = pos('看门狗');
+    const pFw4 = pos('fw4 防火墙');
+    check('防火墙状态页保留当前连接与 WireGuard 在线设备两个区块',
+      pConn >= 0 && pWgOnline >= 0, 'conn@' + pConn + ' wg@' + pWgOnline);
+    check('当前连接与 WireGuard 在线设备排在规则集健康之前',
+      pConn >= 0 && pWgOnline >= 0 && pHealth >= 0
+      && pConn < pWgOnline && pWgOnline < pHealth,
+      'conn@' + pConn + ' wg@' + pWgOnline + ' health@' + pHealth);
+    check('当前连接与 WireGuard 在线设备排在规则集健康+看门狗+init 脚本状态之前',
+      pWgOnline >= 0 && pWatch > pWgOnline && pFw4 > pWgOnline,
+      'wg@' + pWgOnline + ' watch@' + pWatch + ' fw4@' + pFw4);
+  }
 
   /* ───────────────────────────────────────────────────────────── */
   sec('2. 数据没到齐之前，默认页不渲染（真求值 x-show）');

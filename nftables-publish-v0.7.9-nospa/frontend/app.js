@@ -96,46 +96,27 @@ function app() {
     // 「网络接口」仍然留在 navItems 里 —— 配置还是要能改，只是不再是默认页。
     currentNav: 'firewall-status',
     navItems: [
-      // 「防火墙状态」排第一（2026-10-30）。
-      //
-      // 为什么：它是**默认打开的页**，也是用户最常看的一页 ——
-      // 「防火墙到底还活着吗、规则装上没」。
-      // 默认页却排在导航第 11 位，两头不对付：
-      //   · 用户每次进来都要在左边找一遍才看见自己已经在那页；
-      //   · 更别扭的是，前十项是配置项（网络接口、敲门、转发、日志……），
-      //     默认页夹在配置项中间，视觉上像「某个配置的子页」。
-      //
-      // 排到第一位之后，导航第一项 = 默认页 = 最该先看的那页，三者一致。
-      //
-      // 「网络接口」等配置项的相对次序不变 —— 只把状态页提到最前，
-      // 不是把配置页全打乱（配置项之间的顺序是有含义的：
-      // 网络接口 → 端口转发 → 信任IP 是「先有网、再有转发、再定谁能进」的链路）。
-      { id: 'firewall-status', label: '防火墙状态', icon: '🛡️' },
-      // 「系统信息」紧跟在「防火墙状态」后面 ——
-      // 两者都是「看一眼设备现在怎么样」的状态页，不是配置项。
-      // 排在一起是因为用户排查时的顺序就是：设备本身 → 防火墙状态。
-      { id: 'system-info', label: '系统信息', icon: 'ℹ️' },
-      // openwrtOnly = 这一页只在路由器本机上有意义（云服务器上没有
-      // OpenWrt 的 network/uci/dnsmasq，也没有「转发到内网设备」这回事）。
-      // 云服务器模式下由 index.html 的 x-show 隐藏。
-      { id: 'network', label: '网络接口', openwrtOnly: true },
-      { id: 'knock', label: '端口敲门' },
-      { id: 'ports', label: '端口转发', openwrtOnly: true },
-      { id: 'wg-vpn', label: 'WireGuard VPN' },
-      { id: 'trust', label: '信任IP' },
-      { id: 'logs', label: '日志开关' },
-      { id: 'syslog', label: '系统日志' },
-      // 「访客」紧跟在「系统日志」后面 ——
-      // 两页都是「看」而不是「配」：系统日志看发生了什么，访客看**谁**来过。
-      // 放在一起是因为排查顺序就是「先看事件，再看来源」。
-      { id: 'visitors', label: '访客' },
-      { id: 'foreign', label: '国外IP拦截' },
-      { id: 'dns-lan', label: 'DNS 设置', icon: '🌐', openwrtOnly: true },
-      { id: 'ddns', label: 'DDNS' },
-      { id: 'firewall', label: '防火墙规则' },
-      { id: 'lists', label: '名单管理', icon: '📋' },
-      { id: 'reverse-proxy', label: '反代管理' },
-      { id: 'intro', label: '功能介绍', icon: '📖' },
+      // 左侧导航按 5 组整理（2026-12-18）：
+      //   状态与监控 → 远程接入 → 对外服务 → 防火墙与策略 → 网络与基础。
+      // 「防火墙状态」仍排第一（默认页 = 导航第一项）；
+      // 17 项原有 id/label/openwrtOnly 原样保留，openwrtOnly 页在云服务器模式下隐藏。
+      { id: 'firewall-status', label: '防火墙状态', group: '状态与监控' },
+      { id: 'system-info', label: '系统信息', group: '状态与监控' },
+      { id: 'syslog', label: '系统日志', group: '状态与监控' },
+      { id: 'visitors', label: '访客', group: '状态与监控' },
+      { id: 'knock', label: '端口敲门', group: '远程接入' },
+      { id: 'wg-vpn', label: 'WireGuard VPN', group: '远程接入' },
+      { id: 'reverse-proxy', label: '反代管理', group: '对外服务' },
+      { id: 'ports', label: '端口转发', group: '对外服务', openwrtOnly: true },
+      { id: 'firewall', label: '防火墙规则', group: '防火墙与策略' },
+      { id: 'lists', label: '名单管理', group: '防火墙与策略' },
+      { id: 'trust', label: '信任IP', group: '防火墙与策略' },
+      { id: 'foreign', label: '国外IP拦截', group: '防火墙与策略' },
+      { id: 'logs', label: '日志开关', group: '防火墙与策略' },
+      { id: 'network', label: '网络接口', group: '网络与基础', openwrtOnly: true },
+      { id: 'dns-lan', label: 'DNS 设置', group: '网络与基础', openwrtOnly: true },
+      { id: 'ddns', label: 'DDNS', group: '网络与基础' },
+      { id: 'intro', label: '功能介绍', group: '网络与基础' },
     ],
     config: {},
     savedConfig: null,
@@ -688,6 +669,13 @@ function app() {
      */
     isLinuxServer() {
       return this.platform === 'linux_server';
+    },
+
+    shouldShowNavGroup(item, idx) {
+      if (!item || !item.group) return false;
+      if (item.openwrtOnly && this.isLinuxServer()) return false;
+      return !this.navItems.some((it, i) =>
+        i < idx && it.group === item.group && (!it.openwrtOnly || !this.isLinuxServer()));
     },
 
     async checkAuth() {
