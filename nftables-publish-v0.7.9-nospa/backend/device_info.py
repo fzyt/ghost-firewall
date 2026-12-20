@@ -46,8 +46,10 @@ OpenWrt 上的环境差异（真机上要重点验的）
 所有采集路径在读不到时都返回 None / 空列表，**不会抛异常** ——
 「这台设备上没这个文件」是常态，不是故障。
 """
+import ipaddress
 import os
 import re
+import subprocess
 import time
 
 # ── 单个文件读取的小工具 ────────────────────────────────────
@@ -1292,6 +1294,260 @@ def collect_dhcp_hosts():
         if not h['name']:
             h['name'] = h['section']
     return out
+
+
+def _norm_mac(raw):
+    """MAC 统一为小写 xx:xx:xx:xx:xx:xx；非法或全 0 返回空串。"""
+    s = str(raw or '').strip().lower().replace('-', ':')
+    if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', s):
+        return ''
+    if s == '00:00:00:00:00:00':
+        return ''
+    return s
+
+
+def _run_ip_neigh(family):
+    """只读执行 ip -4/-6 neigh show；失败返回空串。"""
+    try:
+        p = subprocess.run(['ip', '-' + family, 'neigh', 'show'],
+                           capture_output=True, text=True, timeout=3)
+        return (p.stdout or '') if p.returncode == 0 else ''
+    except Exception:
+        return ''
+
+
+def _valid_ipv4(raw):
+    s = str(raw if raw is not None else '').strip()
+    if not s or any(ch.isspace() for ch in s):
+        raise ValueError('invalid IPv4')
+    try:
+        addr = ipaddress.IPv4Address(s)
+    except ValueError:
+        raise ValueError('invalid IPv4')
+    if addr.is_unspecified or addr.is_multicast:
+        raise ValueError('invalid IPv4')
+    return str(addr)
+
+
+def _short_hostname(name):
+    s = str(name or '').strip().lower()
+    if not s or s == '*':
+        return ''
+    return s.split('.', 1)[0]
+
+
+def _filter_ipv6(raw):
+    try:
+        addr = ipaddress.IPv6Address(str(raw or '').strip())
+    except ValueError:
+        return None
+    if (addr.is_link_local or addr.is_loopback or addr.is_multicast
+            or addr.is_unspecified or addr.ipv4_mapped is not None):
+        return None
+    return addr
+
+
+def _parse_odhcpd(odhcpd_text):
+    entries = []
+    addr_set = set()
+    for raw in (odhcpd_text or '').splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        toks = line.split()
+        if len(toks) < 2:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(toks[0])
+        except ValueError:
+            continue
+        norm = str(addr)
+        entries.append((norm, toks[1:]))
+        addr_set.add(norm)
+    return entries, addr_set
+
+
+def _parse_neigh6(neigh6_text, mac):
+    out = []
+    if not mac:
+        return out
+    states = {'REACHABLE', 'STALE', 'DELAY', 'PROBE', 'PERMANENT',
+              'NOARP', 'FAILED', 'INCOMPLETE'}
+    for line in (neigh6_text or '').splitlines():
+        toks = line.split()
+        if len(toks) < 2:
+            continue
+        if 'lladdr' not in toks:
+            continue
+        i = toks.index('lladdr')
+        if i + 1 >= len(toks):
+            continue
+        if _norm_mac(toks[i + 1]) != mac:
+            continue
+        upper = [t.upper() for t in toks[1:]]
+        if 'FAILED' in upper or 'INCOMPLETE' in upper:
+            continue
+        state = ''
+        for t in upper:
+            if t in states:
+                state = t
+        addr = _filter_ipv6(toks[0])
+        if addr is not None:
+            out.append((addr, state))
+    return out
+
+
+def resolve_ipv6_for_ipv4(ip4, *, neigh4_text=None, arp_text=None,
+                           dhcp_leases_text=None, neigh6_text=None,
+                           odhcpd_text=None):
+    """按 IPv4 反查设备 MAC/主机名，再收集并排序候选 IPv6（只读）。"""
+    norm_ip4 = _valid_ipv4(ip4)
+
+    if neigh4_text is None:
+        neigh4_text = _run_ip_neigh('4')
+    if arp_text is None:
+        arp_text = _read_text('/proc/net/arp', 256 * 1024) or ''
+    if dhcp_leases_text is None:
+        dhcp_leases_text = _read_text('/tmp/dhcp.leases', 512 * 1024) or ''
+    if neigh6_text is None:
+        neigh6_text = _run_ip_neigh('6')
+    if odhcpd_text is None:
+        odhcpd_text = _read_text('/tmp/hosts/odhcpd', 512 * 1024) or ''
+
+    mac = ''
+    hostname = ''
+    for line in (neigh4_text or '').splitlines():
+        toks = line.split()
+        if len(toks) < 2 or toks[0] != norm_ip4:
+            continue
+        if 'FAILED' in toks or 'INCOMPLETE' in toks:
+            continue
+        if 'lladdr' in toks:
+            i = toks.index('lladdr')
+            if i + 1 < len(toks):
+                m = _norm_mac(toks[i + 1])
+                if m and not mac:
+                    mac = m
+    for line in (arp_text or '').splitlines()[1:]:
+        toks = line.split()
+        if len(toks) < 4 or toks[0] != norm_ip4:
+            continue
+        if toks[2] == '0x0':
+            continue
+        m = _norm_mac(toks[3])
+        if m and not mac:
+            mac = m
+    for line in (dhcp_leases_text or '').splitlines():
+        toks = line.split()
+        if len(toks) < 4:
+            continue
+        try:
+            if str(ipaddress.IPv4Address(toks[2])) != norm_ip4:
+                continue
+        except ValueError:
+            continue
+        m = _norm_mac(toks[1])
+        if m and not mac:
+            mac = m
+        h = toks[3].strip().strip('"')
+        if h and h != '*' and not hostname:
+            hostname = h
+
+    odhcpd_entries, odhcpd_set = _parse_odhcpd(odhcpd_text)
+    lease_short = _short_hostname(hostname)
+
+    collected = {}
+
+    def _add(addr, source, state='', from_dhcpv6=False):
+        key = str(addr)
+        item = collected.get(key)
+        if item is None:
+            item = {'state': state, 'sources': set(),
+                    'from_dhcpv6': bool(from_dhcpv6)}
+            collected[key] = item
+        else:
+            if not item['state'] and state:
+                item['state'] = state
+            item['from_dhcpv6'] = item['from_dhcpv6'] or bool(from_dhcpv6)
+        item['sources'].add(source)
+        return item
+
+    for addr, state in _parse_neigh6(neigh6_text, mac):
+        key = str(addr)
+        in_dhcp6 = key in odhcpd_set
+        item = _add(addr, 'neigh6', state, from_dhcpv6=in_dhcp6)
+        if in_dhcp6:
+            item['sources'].add('odhcpd')
+
+    if lease_short:
+        for norm, hosts in odhcpd_entries:
+            if not any(_short_hostname(h) == lease_short for h in hosts):
+                continue
+            addr = _filter_ipv6(norm)
+            if addr is None:
+                continue
+            _add(addr, 'odhcpd', '', from_dhcpv6=True)
+
+    ula_net = ipaddress.IPv6Network('fc00::/7')
+    ranked = []
+    for key, item in collected.items():
+        addr = ipaddress.IPv6Address(key)
+        is_ula = addr in ula_net
+        is_public = addr.is_global and not is_ula
+        is_eui64 = addr.packed[11] == 0xff and addr.packed[12] == 0xfe
+        from_dhcpv6 = item['from_dhcpv6']
+        boost = bool(from_dhcpv6 or is_eui64)
+        if is_public:
+            scope = 'global'
+            if boost:
+                priority = 1
+                if from_dhcpv6 and is_eui64:
+                    label = '公网稳定'
+                elif from_dhcpv6:
+                    label = 'DHCPv6 公网'
+                else:
+                    label = '公网 EUI-64'
+            else:
+                priority = 2
+                label = '公网 IPv6'
+        elif is_ula:
+            scope = 'ula'
+            if boost:
+                priority = 3
+                label = 'ULA 稳定'
+            else:
+                priority = 4
+                label = 'ULA 内网'
+        else:
+            scope = 'global'
+            priority = 2
+            label = '公网 IPv6'
+        sources = item['sources']
+        if 'neigh6' in sources and 'odhcpd' in sources:
+            source = 'neigh6+odhcpd'
+        elif 'odhcpd' in sources:
+            source = 'odhcpd'
+        else:
+            source = 'neigh6'
+        state_rank = {'REACHABLE': 0, 'STALE': 1}.get(item['state'], 2)
+        ranked.append((priority, state_rank, key, {
+            'address': key,
+            'label': label,
+            'scope': scope,
+            'stable': priority in (1, 3),
+            'source': source,
+            'suffix': ':'.join(addr.exploded.split(':')[-4:]),
+        }))
+
+    ranked.sort(key=lambda t: (t[0], t[1], t[2]))
+    candidates = [t[3] for t in ranked]
+    return {
+        'ip4': norm_ip4,
+        'mac': mac or '',
+        'hostname': hostname or '',
+        'recommended': candidates[0]['address'] if candidates else '',
+        'candidates': candidates,
+    }
 
 
 def collect_public_ip():

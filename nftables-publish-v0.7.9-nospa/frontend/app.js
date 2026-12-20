@@ -120,6 +120,8 @@ function app() {
     ],
     config: {},
     savedConfig: null,
+    // 端口转发页按规则下标保存 IPv4 -> IPv6 解析辅助状态（绝不写进 forward_rules）。
+    forwardIpv6Lookup: {},
     _onConfigRevUpdated: null,
     logdConfig: {
       log_ip: '',
@@ -781,6 +783,7 @@ function app() {
     clearSensitiveState() {
       this.config = {};
       this.savedConfig = null;
+      this.forwardIpv6Lookup = {};
       this.rp = { rules: [], certificates: [], settings: {} };
       if (this.sp) {
         this.sp = { rules: [], certificates: [], gateway_port: 8443, loading: false };
@@ -951,6 +954,7 @@ function app() {
 
     async loadConfig() {
       this.loading = true;
+      this.forwardIpv6Lookup = {};
       try {
         const data = await api.get('/api/config');
         // 只读视图先摘出来，再赋给 this.config。
@@ -1114,6 +1118,9 @@ function app() {
         }
         this.config.whitelist_timeout = wt;
         this.knockDirty = false;
+      }
+      if (scope === 'forward') {
+        this.forwardIpv6Lookup = {};
       }
     },
 
@@ -3922,6 +3929,91 @@ function app() {
 
     removeForwardRule(index) {
       this.config.forward_rules.splice(index, 1);
+      const shifted = {};
+      for (const k of Object.keys(this.forwardIpv6Lookup || {})) {
+        const i = Number(k);
+        if (i === index) continue;
+        shifted[i > index ? i - 1 : i] = this.forwardIpv6Lookup[k];
+      }
+      this.forwardIpv6Lookup = shifted;
+    },
+
+    _forwardIpv6State(index) {
+      if (!this.forwardIpv6Lookup || typeof this.forwardIpv6Lookup !== 'object') {
+        this.forwardIpv6Lookup = {};
+      }
+      if (!this.forwardIpv6Lookup[index]) {
+        this.forwardIpv6Lookup[index] = {
+          loading: false, mac: '', hostname: '', candidates: [],
+          message: '', error: '', autoFilledValue: '', userEdited: false,
+        };
+      }
+      return this.forwardIpv6Lookup[index];
+    },
+
+    async resolveForwardIpv6(index, { force = false } = {}) {
+      const rules = (this.config && this.config.forward_rules) || [];
+      const rule = rules[index];
+      if (!rule) return;
+      const ip4 = String(rule.target_ip || '').trim();
+      const parts = ip4.split('.');
+      const validIp4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(ip4)
+        && parts.every(p => Number(p) >= 0 && Number(p) <= 255);
+      const st = this._forwardIpv6State(index);
+      if (!validIp4) {
+        if (force) {
+          st.error = '请输入合法的 IPv4 地址';
+          st.message = '';
+        }
+        return;
+      }
+      if (st.loading) return;
+      st.loading = true;
+      st.error = '';
+      st.message = '';
+      try {
+        const data = unwrap(await api.get(
+          '/api/network/resolve-ipv6?ip4=' + encodeURIComponent(ip4))) || {};
+        const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+        st.mac = data.mac || '';
+        st.hostname = data.hostname || '';
+        st.candidates = candidates;
+        const cur6 = String(rule.target_ipv6 || '').trim();
+        const autoVal = String(st.autoFilledValue || '');
+        const userCustom = !!cur6 && (st.userEdited === true || cur6 !== autoVal);
+        if (data.recommended && (force || !userCustom)) {
+          rule.target_ipv6 = data.recommended;
+          st.autoFilledValue = data.recommended;
+          st.userEdited = false;
+        }
+        if (!candidates.length) {
+          st.message = '未查到该设备的 IPv6 记录（设备可能未启用 IPv6 或暂无 IPv6 通信），可手动填写';
+        } else {
+          const top = candidates[0];
+          st.message = '已按 MAC ' + st.mac + ' 自动匹配（'
+            + ((top && top.label) || 'IPv6') + '），可直接手动修改';
+        }
+      } catch (e) {
+        st.error = e.message || '匹配 IPv6 失败';
+      } finally {
+        st.loading = false;
+      }
+    },
+
+    onForwardIpv6ManualInput(index) {
+      const rules = (this.config && this.config.forward_rules) || [];
+      if (!rules[index]) return;
+      const st = this._forwardIpv6State(index);
+      st.userEdited = true;
+    },
+
+    pickForwardIpv6Candidate(index, addr) {
+      const rules = (this.config && this.config.forward_rules) || [];
+      const rule = rules[index];
+      if (!rule) return;
+      const st = this._forwardIpv6State(index);
+      rule.target_ipv6 = String(addr || '').trim();
+      st.userEdited = true;
     },
 
     async loadRules() {

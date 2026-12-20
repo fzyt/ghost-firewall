@@ -5250,6 +5250,21 @@ def get_wan_detect():
                         "message": f"WAN 接口探测失败: {e}"}), 500
 
 
+@app.route('/api/network/resolve-ipv6', methods=['GET'])
+def resolve_network_ipv6():
+    """按 IPv4 只读解析设备的 IPv6 候选地址（需要登录）。"""
+    if not _is_authenticated():
+        return jsonify({'success': False, 'code': 'AUTH_REQUIRED',
+                        'message': '未登录'}), 401
+    ip4 = (request.args.get('ip4') or '').strip()
+    try:
+        result = device_info.resolve_ipv6_for_ipv4(ip4)
+    except ValueError:
+        return jsonify({'success': False, 'code': 'INVALID_IP4',
+                        'message': '请输入合法的 IPv4 地址'}), 400
+    return jsonify({'success': True, 'data': result})
+
+
 def _ensure_lan_essentials(path, has_pppoe=False):
     """确保 LAN 接口关键字段存在，防止配置丢失导致路由器失联"""
     with open(path, 'r') as f:

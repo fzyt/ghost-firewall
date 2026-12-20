@@ -1717,13 +1717,39 @@
                 <div>
                   <label class="block text-sm font-medium mb-1">目标服务器 IPv4</label>
                   <input type="text" x-model="rule.target_ip" placeholder="192.168.4.226"
+                    @blur="resolveForwardIpv6(index)"
                     class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
                 </div>
                 <div>
-                  <label class="block text-sm font-medium mb-1">IPv6 地址</label>
-                  <input type="text" x-model="rule.target_ipv6" placeholder="fd93:86bb:a142:0:e9d:92ff:fe87:fd28"
+                  <div class="flex items-center justify-between mb-1">
+                    <label class="block text-sm font-medium">IPv6 地址</label>
+                    <button type="button" @click="resolveForwardIpv6(index, { force: true })"
+                      :disabled="forwardIpv6Lookup[index] && forwardIpv6Lookup[index].loading"
+                      class="text-xs px-2 py-0.5 border rounded hover:bg-gray-100 disabled:opacity-50">
+                      <span x-text="forwardIpv6Lookup[index] && forwardIpv6Lookup[index].loading ? '匹配中...' : '按 IPv4 匹配'"></span>
+                    </button>
+                  </div>
+                  <input type="text" x-model="rule.target_ipv6" @input="onForwardIpv6ManualInput(index)"
+                    placeholder="fd93:86bb:a142:0:e9d:92ff:fe87:fd28"
                     class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
                   <p class="text-xs text-gray-400 mt-1">本地/公网 IPv6 地址均可</p>
+                  <p x-show="forwardIpv6Lookup[index] && forwardIpv6Lookup[index].error"
+                    class="text-xs text-red-600 mt-1"
+                    x-text="forwardIpv6Lookup[index] && forwardIpv6Lookup[index].error"></p>
+                  <p x-show="forwardIpv6Lookup[index] && forwardIpv6Lookup[index].message"
+                    class="text-xs text-gray-500 mt-1"
+                    x-text="forwardIpv6Lookup[index] && forwardIpv6Lookup[index].message"></p>
+                  <div x-show="forwardIpv6Lookup[index] && forwardIpv6Lookup[index].candidates && forwardIpv6Lookup[index].candidates.length"
+                    class="flex flex-wrap gap-1 mt-2">
+                    <template x-for="(cand, ci) in ((forwardIpv6Lookup[index] && forwardIpv6Lookup[index].candidates) || [])" :key="ci">
+                      <button type="button" @click="pickForwardIpv6Candidate(index, cand.address)"
+                        :class="(rule.target_ipv6 || '').trim() === cand.address ? 'border-black bg-black text-white' : 'border-gray-300 bg-white hover:bg-gray-100'"
+                        class="text-xs px-2 py-0.5 border rounded font-mono">
+                        <span x-text="cand.address"></span>
+                        <span class="opacity-70" x-text="' · ' + cand.label"></span>
+                      </button>
+                    </template>
+                  </div>
                 </div>
               </div>
               <button @click="removeForwardRule(index)"
