@@ -162,6 +162,8 @@ async function bootWithAuthListener(env) {
       && modal.includes('shadowrocket_rules')
       && modal.includes('copyShadowrocketUri()')
       && modal.includes('copyShadowrocketRules()'));
+    ok('WireGuard 二维码下方注明 Shadowrocket 可直接复用',
+      modal.includes('Shadowrocket（小火箭）也可直接扫描此二维码复用导入；如需分流规则参考，可切换到上方「Shadowrocket（小火箭）」标签。'));
     ok('WG 弹窗不使用 x-html',
       modal !== '' && !modal.includes('x-html'));
   }
