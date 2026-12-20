@@ -229,6 +229,7 @@ function app() {
     // 端口敲门页面：顶部总览 + 3 个独立子标签 + 3 档互斥模式。
     knockTab: 'knock',
     knockMode: 'static',
+    savedKnockMode: 'static',
     knockDirty: false,
     knockMessage: '',
     spa: {
@@ -859,6 +860,7 @@ function app() {
         this.totpKnock.preview_expires_at = 0;
         this.totpKnock.countdown = 0;
       }
+      this.savedKnockMode = 'static';
       this.knockDirty = false;
       this.knockMessage = '';
       if (this._totpTimer) {
@@ -1251,6 +1253,7 @@ function app() {
     async afterKnockStaticSaved() {
       if (this.currentNav !== 'knock') return;
       this.knockDirty = false;
+      let totpClosed = true;
       if (this.knockMode === 'static' && this.totpKnock && this.totpKnock.enabled) {
         try {
           const r = await api.post('/api/totp-knock/config', {
@@ -1267,9 +1270,13 @@ function app() {
           this.applyTotpKnockData(unwrap(r) || {});
           this.knockDirty = false;
         } catch (e) {
+          totpClosed = false;
           this.totpKnock.error = e.message || '关闭 TOTP 动态敲门失败';
           this.showToast(this.totpKnock.error, 'error');
         }
+      }
+      if (totpClosed && this.knockMode === 'static') {
+        this.savedKnockMode = 'static';
       }
       this.knockMessage = '固定 4 端口配置已保存：请到「防火墙规则」页点击「应用规则」后生效';
     },
@@ -2660,12 +2667,39 @@ function app() {
 
     // ── 端口敲门页面：总览摘要、三档模式切换与未保存提示 ──────────
     knockModeSummary() {
-      if (this.totpKnock && this.totpKnock.enabled) {
-        if (this.totpKnock.mode === 'draytek_totp') return 'iOS PortKnock (DrayTek TOTP)';
-        return 'TOTP 全动态 4 端口';
-      }
-      const proto = String((this.config && this.config.knock_protocol) || 'udp').toUpperCase();
+      if (this.savedKnockMode === 'draytek_totp') return 'iOS PortKnock (DrayTek TOTP)';
+      if (this.savedKnockMode === 'ghost_4port') return 'TOTP 全动态 4 端口';
+      const proto = String(
+        (this.savedConfig && this.savedConfig.knock_protocol)
+        || (this.config && this.config.knock_protocol)
+        || 'udp'
+      ).toUpperCase();
       return '固定 4 端口 (' + proto + ')';
+    },
+
+    knockModeLabel(mode) {
+      if (mode === 'draytek_totp') return 'iOS PortKnock (DrayTek TOTP)';
+      if (mode === 'ghost_4port') return 'TOTP 全动态 4 端口';
+      return '固定 4 端口';
+    },
+
+    isKnockModeActive(mode) {
+      return this.savedKnockMode === mode;
+    },
+
+    isKnockModePending(mode) {
+      return this.knockMode === mode && this.savedKnockMode !== mode;
+    },
+
+    backToActiveKnockMode() {
+      this.knockMode = this.savedKnockMode;
+      if (this.savedKnockMode !== 'static' && this.totpKnock) {
+        this.totpKnock.mode = this.savedKnockMode;
+      }
+      this.knockMessage = '';
+      if (!this.isScopeDirty || !this.isScopeDirty('knock')) {
+        this.knockDirty = false;
+      }
     },
 
     spaSummary() {
@@ -2685,7 +2719,7 @@ function app() {
       if (!['static', 'ghost_4port', 'draytek_totp'].includes(mode)) return;
       this.knockMode = mode;
       if (this.totpKnock && mode !== 'static') this.totpKnock.mode = mode;
-      this.knockDirty = true;
+      this.knockDirty = (mode !== this.savedKnockMode) || this.knockDirty;
       this.knockMessage = '';
     },
 
@@ -2929,8 +2963,9 @@ function app() {
       this.totpKnock.prefix_port1 = Number(data.prefix_port1 || 5555);
       this.totpKnock.prefix_port2 = Number(data.prefix_port2 || 5556);
       this.totpKnock.server = data.server || '';
+      this.savedKnockMode = this.totpKnock.enabled ? this.totpKnock.mode : 'static';
       if (!this.knockDirty) {
-        this.knockMode = this.totpKnock.enabled ? this.totpKnock.mode : 'static';
+        this.knockMode = this.savedKnockMode;
       }
       this.totpKnock.suggested_server = data.suggested_server || '';
       this.totpKnock.keys_set = !!data.keys_set;

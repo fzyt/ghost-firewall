@@ -642,17 +642,13 @@ MUTATIONS = [
 
     ('F15 knockModeSummary 把 DrayTek 模式误报为 TOTP 全动态',
      APP_JS, [(
-         """        if (this.totpKnock.mode === 'draytek_totp') return 'iOS PortKnock (DrayTek TOTP)';""",
-         """        if (this.totpKnock.mode === 'draytek_totp') return 'TOTP 全动态 4 端口';""",
+         """      if (this.savedKnockMode === 'draytek_totp') return 'iOS PortKnock (DrayTek TOTP)';""",
+         """      if (this.savedKnockMode === 'draytek_totp') return 'TOTP 全动态 4 端口';""",
      )]),
     ('F16 selectKnockMode 不标记未保存改动',
      APP_JS, [(
-         """      this.knockMode = mode;
-      if (this.totpKnock && mode !== 'static') this.totpKnock.mode = mode;
-      this.knockDirty = true;""",
-         """      this.knockMode = mode;
-      if (this.totpKnock && mode !== 'static') this.totpKnock.mode = mode;
-      this.knockDirty = false;""",
+         """      this.knockDirty = (mode !== this.savedKnockMode) || this.knockDirty;""",
+         """      this.knockDirty = false;""",
      )]),
     ('F17 selectKnockMode 拒绝 draytek_totp',
      APP_JS, [(
@@ -701,10 +697,10 @@ MUTATIONS = [
     ('F24 applyTotpKnockData 未保存改动时仍覆盖 knockMode',
      APP_JS, [(
          """      if (!this.knockDirty) {
-        this.knockMode = this.totpKnock.enabled ? this.totpKnock.mode : 'static';
+        this.knockMode = this.savedKnockMode;
       }""",
          """      if (true) {
-        this.knockMode = this.totpKnock.enabled ? this.totpKnock.mode : 'static';
+        this.knockMode = this.savedKnockMode;
       }""",
      )]),
     ('F25 generateTotpSecret 不保存 otpauth_uri',

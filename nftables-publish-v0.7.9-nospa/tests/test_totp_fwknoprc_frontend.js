@@ -122,6 +122,9 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && /knockMode: 'static'/.test(appjs)
       && /knockDirty: false/.test(appjs)
       && /knockMessage: ''/.test(appjs));
+    ok('app.js 声明 savedKnockMode 默认 static 并在清理时重置',
+      /savedKnockMode: 'static'/.test(appjs)
+      && /this\.savedKnockMode = 'static'/.test(appjs));
     ok('端口敲门三档单选模式卡片齐全',
       knockBlock.includes("selectKnockMode('static')")
       && knockBlock.includes("selectKnockMode('ghost_4port')")
@@ -129,6 +132,22 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && knockBlock.includes('固定 4 端口')
       && knockBlock.includes('TOTP 全动态 4 端口')
       && knockBlock.includes('iOS PortKnock（DrayTek TOTP）'));
+    ok('三档模式含互斥说明、生效中/待切换/未启用徽章与返回当前生效模式按钮',
+      knockBlock.includes('三选一互斥，同时仅 1 种生效')
+      && knockBlock.includes('生效中')
+      && knockBlock.includes('待切换（未保存）')
+      && knockBlock.includes('未启用')
+      && knockBlock.includes("isKnockModeActive('static')")
+      && knockBlock.includes("isKnockModeActive('ghost_4port')")
+      && knockBlock.includes("isKnockModeActive('draytek_totp')")
+      && knockBlock.includes("isKnockModePending('static')")
+      && knockBlock.includes("isKnockModePending('ghost_4port')")
+      && knockBlock.includes("isKnockModePending('draytek_totp')")
+      && knockBlock.includes('backToActiveKnockMode()')
+      && knockBlock.includes('knockMode !== savedKnockMode')
+      && knockBlock.includes('knockModeLabel(savedKnockMode)')
+      && knockBlock.includes('knockModeLabel(knockMode)')
+      && knockBlock.includes('返回当前生效模式'));
     ok('固定 4 端口面板含 4 端口/协议/保存与自动关闭 TOTP 提示',
       knockBlock.includes('x-model.number="config.knock1_port"')
       && knockBlock.includes('x-model.number="config.knock4_port"')
@@ -468,6 +487,12 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && state.totpKnock.runtime.running === true);
     ok('loadTotpKnockConfig 同步 knockMode 并清除脏标记',
       state.knockMode === 'draytek_totp' && state.knockDirty === false);
+    ok('loadTotpKnockConfig 按服务端返回同步 savedKnockMode 与三档状态',
+      state.savedKnockMode === 'draytek_totp'
+      && state.isKnockModeActive('draytek_totp') === true
+      && state.isKnockModeActive('ghost_4port') === false
+      && state.isKnockModeActive('static') === false
+      && state.isKnockModePending('draytek_totp') === false);
     ok('knockModeSummary 显示 DrayTek TOTP',
       state.knockModeSummary() === 'iOS PortKnock (DrayTek TOTP)');
     ok('loadTotpKnockConfig 启动倒计时定时器',
@@ -478,6 +503,17 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       state.knockMode === 'ghost_4port'
       && state.totpKnock.mode === 'ghost_4port'
       && state.knockDirty === true);
+    ok('未保存切换不改变生效模式摘要，active=draytek 且 pending=ghost',
+      state.savedKnockMode === 'draytek_totp'
+      && state.knockModeSummary() === 'iOS PortKnock (DrayTek TOTP)'
+      && state.isKnockModeActive('draytek_totp') === true
+      && state.isKnockModeActive('ghost_4port') === false
+      && state.isKnockModePending('ghost_4port') === true
+      && state.isKnockModePending('draytek_totp') === false && state.isKnockModePending('static') === false);
+    ok('knockModeLabel 三档文案正确',
+      state.knockModeLabel('static') === '固定 4 端口'
+      && state.knockModeLabel('ghost_4port') === 'TOTP 全动态 4 端口'
+      && state.knockModeLabel('draytek_totp') === 'iOS PortKnock (DrayTek TOTP)');
     state.knockMessage = 'old';
     state.markKnockDirty();
     ok('markKnockDirty 清除旧保存反馈', state.knockDirty === true && state.knockMessage === '');
@@ -491,6 +527,15 @@ const tick = () => new Promise(r => setTimeout(r, 0));
     await tick();
     ok('loadTotpKnockConfig 在存在未保存改动时不覆盖用户选择的 knockMode',
       state.knockMode === 'ghost_4port' && state.knockDirty === true);
+
+    state.knockMessage = '待切换提示';
+    state.backToActiveKnockMode();
+    ok('backToActiveKnockMode 返回当前生效模式并清理提示',
+      state.knockMode === 'draytek_totp'
+      && state.totpKnock.mode === 'draytek_totp'
+      && state.knockMessage === ''
+      && state.knockDirty === false
+      && state.isKnockModePending('ghost_4port') === false);
 
     const postResp = {
       data: {
@@ -548,6 +593,10 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       },
     } } });
     state.selectKnockMode('ghost_4port');
+    ok('保存前切换 ghost_4port 仍保持原生效模式与摘要',
+      state.savedKnockMode === 'draytek_totp'
+      && state.knockModeSummary() === 'iOS PortKnock (DrayTek TOTP)'
+      && state.isKnockModePending('ghost_4port') === true);
     state.totpKnock.period = 60;
     state.totpKnock.window = 1;
     await state.saveTotpKnockConfig();
@@ -557,6 +606,12 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && ghostCall.body.mode === 'ghost_4port'
       && ghostCall.body.period === 60
       && state.knockMode === 'ghost_4port');
+    ok('保存成功后 savedKnockMode 与总览摘要才切换为新模式',
+      state.savedKnockMode === 'ghost_4port'
+      && state.knockModeSummary() === 'TOTP 全动态 4 端口'
+      && state.isKnockModeActive('ghost_4port') === true
+      && state.isKnockModeActive('draytek_totp') === false
+      && state.isKnockModePending('ghost_4port') === false);
 
     // 静态模式保存成功后的自动关闭 TOTP 与反馈
     stubApi(ctx, { post: { '/api/totp-knock/config': {
@@ -582,6 +637,11 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && state.knockDirty === false
       && state.knockMessage.includes('固定 4 端口')
       && state.knockMessage.includes('应用规则'));
+    ok('静态模式保存成功后 savedKnockMode 与总览摘要切换为固定 4 端口',
+      state.savedKnockMode === 'static'
+      && state.knockModeSummary().startsWith('固定 4 端口')
+      && state.isKnockModeActive('static') === true
+      && state.isKnockModeActive('ghost_4port') === false);
 
     stubApi(ctx, { post: {} });
     state.currentNav = 'firewall';

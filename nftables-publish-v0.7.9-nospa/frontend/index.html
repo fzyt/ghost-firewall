@@ -918,6 +918,7 @@
           <div class="bg-gray-50 border rounded-lg p-3">
             <div class="text-xs text-gray-500">端口敲门当前生效模式</div>
             <div class="text-sm font-medium mt-1" x-text="knockModeSummary()"></div>
+            <div class="text-xs text-gray-400 mt-0.5">三选一互斥，同时仅 1 种生效</div>
           </div>
           <div class="bg-gray-50 border rounded-lg p-3">
             <div class="text-xs text-gray-500">SPA 单包授权</div>
@@ -947,23 +948,55 @@
         <div x-show="knockTab === 'knock'" class="space-y-5">
           <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
             <button type="button" @click="selectKnockMode('static')"
-              :class="knockMode === 'static' ? 'border-black bg-white' : 'border-gray-200 bg-gray-50'"
+              :class="[knockMode === 'static' ? 'ring-2 ring-black bg-white' : 'bg-gray-50', isKnockModeActive('static') ? 'border-green-600' : 'border-gray-200']"
               class="text-left border rounded-lg p-4 transition-colors">
-              <div class="text-sm font-semibold">固定 4 端口</div>
+              <div class="flex items-start justify-between gap-2">
+                <div class="text-sm font-semibold">固定 4 端口</div>
+                <span x-show="isKnockModeActive('static')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-800">生效中</span>
+                <span x-show="isKnockModePending('static')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">待切换（未保存）</span>
+                <span x-show="!isKnockModeActive('static') && !isKnockModePending('static')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">未启用</span>
+              </div>
               <p class="text-xs text-gray-500 mt-1">按顺序访问 4 个固定端口，支持 UDP / TCP</p>
             </button>
             <button type="button" @click="selectKnockMode('ghost_4port')"
-              :class="knockMode === 'ghost_4port' ? 'border-black bg-white' : 'border-gray-200 bg-gray-50'"
+              :class="[knockMode === 'ghost_4port' ? 'ring-2 ring-black bg-white' : 'bg-gray-50', isKnockModeActive('ghost_4port') ? 'border-green-600' : 'border-gray-200']"
               class="text-left border rounded-lg p-4 transition-colors">
-              <div class="text-sm font-semibold">TOTP 全动态 4 端口</div>
+              <div class="flex items-start justify-between gap-2">
+                <div class="text-sm font-semibold">TOTP 全动态 4 端口</div>
+                <span x-show="isKnockModeActive('ghost_4port')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-800">生效中</span>
+                <span x-show="isKnockModePending('ghost_4port')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">待切换（未保存）</span>
+                <span x-show="!isKnockModeActive('ghost_4port') && !isKnockModePending('ghost_4port')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">未启用</span>
+              </div>
               <p class="text-xs text-gray-500 mt-1">按密钥与时间窗自动轮换 4 个端口（ghost 4 端口）</p>
             </button>
             <button type="button" @click="selectKnockMode('draytek_totp')"
-              :class="knockMode === 'draytek_totp' ? 'border-black bg-white' : 'border-gray-200 bg-gray-50'"
+              :class="[knockMode === 'draytek_totp' ? 'ring-2 ring-black bg-white' : 'bg-gray-50', isKnockModeActive('draytek_totp') ? 'border-green-600' : 'border-gray-200']"
               class="text-left border rounded-lg p-4 transition-colors">
-              <div class="text-sm font-semibold">iOS PortKnock（DrayTek TOTP）</div>
+              <div class="flex items-start justify-between gap-2">
+                <div class="text-sm font-semibold">iOS PortKnock（DrayTek TOTP）</div>
+                <span x-show="isKnockModeActive('draytek_totp')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-800">生效中</span>
+                <span x-show="isKnockModePending('draytek_totp')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">待切换（未保存）</span>
+                <span x-show="!isKnockModeActive('draytek_totp') && !isKnockModePending('draytek_totp')"
+                  class="shrink-0 text-xs px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">未启用</span>
+              </div>
               <p class="text-xs text-gray-500 mt-1">2 个前置固定 TCP 端口 + 2 个 RFC 6238 动态 TCP 端口</p>
             </button>
+          </div>
+
+          <div x-show="knockMode !== savedKnockMode"
+            class="border border-amber-300 bg-amber-50 text-amber-900 rounded-lg p-3 flex items-start justify-between gap-3">
+            <div class="text-sm"
+              x-text="'当前生效模式为「' + knockModeLabel(savedKnockMode) + '」。点击下方保存并应用防火墙规则后，将切换为「' + knockModeLabel(knockMode) + '」并自动停用原模式（三种模式互斥，同时仅 1 种生效）。'"></div>
+            <button type="button" @click="backToActiveKnockMode()"
+              class="shrink-0 px-3 py-1.5 border border-amber-400 text-amber-700 rounded text-xs hover:bg-amber-100">返回当前生效模式</button>
           </div>
 
           <!-- 固定 4 端口 -->
