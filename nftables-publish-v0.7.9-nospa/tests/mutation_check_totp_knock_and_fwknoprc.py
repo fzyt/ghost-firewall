@@ -911,6 +911,43 @@ MUTATIONS = [
       this.knockDirty = (mode !== this.savedKnockMode) || this.knockDirty;""",
      )]),
 
+    ('F46 saveTotpKnockConfig 向导保存后不把 enabled 同步为 true',
+     APP_JS, [(
+         """        if (this.totpKnock.uiMode === 'wizard') {
+          this.totpKnock.enabled = true;""",
+         """        if (this.totpKnock.uiMode === 'wizard') {
+          this.totpKnock.enabled = false;""",
+     )]),
+    ('F47 saveTotpKnockConfig 向导保存后不同步 savedKnockMode',
+     APP_JS, [(
+         """          this.totpKnock.mode = mode;
+          this.savedKnockMode = mode;
+          this.knockMode = mode;""",
+         """          this.totpKnock.mode = mode;
+          this.savedKnockMode = this.savedKnockMode;
+          this.knockMode = mode;""",
+     )]),
+    ('F48 唯一二维码导出按钮在隐藏二维码时仍与切换按钮重复显示',
+     INDEX_HTML, [(
+         '                <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"\n'
+         '                  x-show="!activeTotpQrUri()"',
+         '                <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"\n'
+         '                  x-show="!activeTotpQrUri() || !totpKnock.exported.qr_visible"',
+     )]),
+    ('F49 只读概览底部动作条恢复重复的修改配置按钮',
+     INDEX_HTML, [(
+         '              <div class="flex items-center gap-2 flex-wrap">\n'
+         '                <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"\n'
+         '                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">\n'
+         "                  <span x-text=\"totpKnock.exporting ? '导出中...' : '查看二维码 / 导出客户端'\"></span>",
+         '              <div class="flex items-center gap-2 flex-wrap">\n'
+         '                <button type="button" @click="editTotpConfig()"\n'
+         '                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">修改配置</button>\n'
+         '                <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"\n'
+         '                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">\n'
+         "                  <span x-text=\"totpKnock.exporting ? '导出中...' : '查看二维码 / 导出客户端'\"></span>",
+     )]),
+
     ('H1 顶部总览条端口敲门摘要绑定错方法',
      INDEX_HTML, [(
          '<div class="text-sm font-medium mt-1" x-text="knockModeSummary()"></div>',

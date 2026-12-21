@@ -3168,6 +3168,8 @@ function app() {
         if (this.savedConfig) this.savedConfig.knock_enabled = true;
         this.applyTotpKnockData(unwrap(r) || {});
         if (this.totpKnock.uiMode === 'wizard') {
+          this.totpKnock.enabled = true;
+          this.totpKnock.mode = mode;
           this.savedKnockMode = mode;
           this.knockMode = mode;
         } else {

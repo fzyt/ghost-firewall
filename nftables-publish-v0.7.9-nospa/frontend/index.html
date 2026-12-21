@@ -1392,8 +1392,6 @@
               </div>
 
               <div class="flex items-center gap-2 flex-wrap">
-                <button type="button" @click="editTotpConfig()"
-                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">修改配置</button>
                 <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"
                   class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
                   <span x-text="totpKnock.exporting ? '导出中...' : '查看二维码 / 导出客户端'"></span>
@@ -1439,7 +1437,7 @@
                 <p class="text-xs text-gray-700 font-medium"
                   x-text="knockMode === 'draytek_totp' ? '标准 otpauth:// 离线扫码二维码（直接用 iPhone PortKnock 扫码导入）' : '离线二维码（totpknock:// URI）'"></p>
                 <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"
-                  x-show="!activeTotpQrUri() || !totpKnock.exported.qr_visible"
+                  x-show="!activeTotpQrUri()"
                   class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
                   <span x-text="totpKnock.exporting ? '导出中...' : '显示二维码 / 导出客户端'"></span>
                 </button>

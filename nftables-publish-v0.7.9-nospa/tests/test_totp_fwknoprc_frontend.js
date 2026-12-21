@@ -220,7 +220,7 @@ const tick = () => new Promise(r => setTimeout(r, 0));
     ok('TOTP 只读概览态无输入框/下拉框且保留只读脚本预览',
       sumBlock.length > 0
       && !/<input\b|<select\b/.test(sumBlock)
-      && sumBlock.includes('修改配置')
+      && (sumBlock.match(/>修改配置<\/button>/g) || []).length === 1
       && sumBlock.includes('密钥状态')
       && sumBlock.includes('轮换线程状态')
       && sumBlock.includes('<details'));
@@ -229,6 +229,10 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && sumBlock.includes('<span>下载 totp_knock_client.py</span>')
       && sumBlock.includes('totpKnock.preview && totpKnock.preview.totp_code_6')
       && (dynBlock.match(/totpKnock\.preview && totpKnock\.preview\.totp_code_6/g) || []).length >= 2);
+    ok('唯一二维码卡片导出按钮仅在未加载 URI 时显示，不与切换按钮重复',
+      dynBlock.includes('x-show="!activeTotpQrUri()"')
+      && !dynBlock.includes('!activeTotpQrUri() || !totpKnock.exported.qr_visible')
+      && dynBlock.includes('显示二维码 / 导出客户端'));
     ok('动态模式生成/导出/下载/复制/清空与二维码切换/去重辅助齐全',
       dynBlock.includes('@click="generateTotpSecret()"')
       && dynBlock.includes('@click="exportTotpClient()"')
@@ -1146,10 +1150,15 @@ const tick = () => new Promise(r => setTimeout(r, 0));
     state.totpKnock.prefix_port1 = 5555;
     state.totpKnock.prefix_port2 = 5556;
     state.totpKnock.server = 'keep.example.com';
+    state.totpKnock.enabled = false;
+    state.totpKnock.mode = 'ghost_4port';
     const saveRet = await state.saveTotpKnockConfig();
     ok('saveTotpKnockConfig 返回 true 且向导保存后仍留在向导态',
       saveRet === true && state.totpKnock.uiMode === 'wizard'
       && state.totpKnock.wizardStep === 1);
+    ok('saveTotpKnockConfig 向导保存后内存态同步 enabled/mode/生效模式',
+      state.totpKnock.enabled === true && state.totpKnock.mode === 'ghost_4port'
+      && state.savedKnockMode === 'ghost_4port' && state.knockMode === 'ghost_4port');
     await state.saveTotpWizardStep1();
     ok('saveTotpWizardStep1 保存成功后进入步骤 2 且更新生效模式',
       state.totpKnock.uiMode === 'wizard'
