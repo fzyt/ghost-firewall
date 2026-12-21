@@ -262,7 +262,19 @@ EXPECT = {
     # addWgPeer / toggleWgPeer / deleteWgPeer 会生成、启用/禁用或删除设备密钥并热更新接口
     # ⇒ 四个都是破坏性档，默认档必须跳过，要显式 --destructive。
     # toggleWgPeer 的标签是「启用/禁用」，不含破坏性关键词，判据靠英文动作名。
-    'saveWgConfig':       ('des', '保存 WireGuard 配置'),
+    # 2026-12-21 WireGuard / TOTP 改为分步向导：保存步骤走 saveWgWizardStep1 /
+    # saveTotpWizardStep1（会写配置并热更新接口或敲门线程）⇒ 破坏性档；
+    # 开始/修改/取消/完成只是前端三态切换，归普通档。
+    'saveWgWizardStep1':  ('des', '保存并进入下一步：添加设备'),
+    'saveTotpWizardStep1': ('des', '保存参数并进入下一步'),
+    'startWgWizard':      ('normal', '开始配置 WireGuard'),
+    'editWgConfig':       ('normal', '修改配置'),
+    'cancelWgWizard':     ('normal', '取消'),
+    'finishWgWizard':     ('normal', '完成配置'),
+    'startTotpWizard':    ('normal', '开始配置'),
+    'editTotpConfig':     ('normal', '修改配置'),
+    'cancelTotpWizard':   ('normal', '取消'),
+    'finishTotpWizard':   ('normal', '完成配置'),
     'addWgPeer':          ('des', '添加设备'),
     'toggleWgPeer':       ('des', '禁用'),
     'deleteWgPeer':       ('des', '删除'),

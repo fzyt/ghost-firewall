@@ -184,23 +184,64 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && knockBlock.includes('knockMode === \'draytek_totp\'')
       && knockBlock.includes('totpKnock.preview.current_ports.join')
       && knockBlock.includes('totpKnock.countdown'));
-    ok('DrayTek 模式含 otpauth 离线二维码与 URI 展示（img :src，无 x-html）',
-      knockBlock.includes('<img :src="totpKnock.exported.otpauth_qr_data_uri"')
-      && knockBlock.includes('<img :src="totpKnock.generated.otpauth_qr_data_uri"')
-      && knockBlock.includes('x-model="totpKnock.generated.otpauth_uri"')
-      && knockBlock.includes('x-text="totpKnock.exported.otpauth_uri"')
-      && knockBlock.includes('iPhone PortKnock 扫码导入')
-      && !knockBlock.includes('x-html'));
-    ok('TOTP 生成/导出/下载/复制/清空按钮与旧二维码绑定保留',
-      knockBlock.includes('@click="saveTotpKnockConfig()"')
-      && knockBlock.includes('@click="generateTotpSecret()"')
-      && knockBlock.includes('@click="exportTotpClient()"')
-      && knockBlock.includes('@click="downloadTotpClient()"')
-      && knockBlock.includes('<span>下载 totp_knock_client.py</span>')
-      && knockBlock.includes('@click="copyTotpClientScript()"')
-      && knockBlock.includes('@click="clearGeneratedTotpSecret()"')
-      && knockBlock.includes('<img :src="totpKnock.generated.qr_data_uri"')
-      && knockBlock.includes('<img :src="totpKnock.exported.qr_data_uri"'));
+    const dynStart = knockBlock.indexOf('<!-- 动态模式：TOTP 全动态');
+    const dynEnd = knockBlock.indexOf('<!-- 子标签 2：SPA 单包授权', dynStart);
+    const dynBlock = dynStart >= 0 && dynEnd > dynStart
+      ? knockBlock.slice(dynStart, dynEnd) : '';
+    ok('动态模式全区块仅保留唯一 1 个离线二维码 img（activeTotpQrUri）',
+      dynBlock.length > 0
+      && (dynBlock.match(/<img\b/g) || []).length === 1
+      && dynBlock.includes('<img :src="activeTotpQrUri()"')
+      && !dynBlock.includes('x-html')
+      && !dynBlock.includes('totpKnock.exported.otpauth_qr_data_uri')
+      && !dynBlock.includes('totpKnock.generated.otpauth_qr_data_uri')
+      && !dynBlock.includes('totpKnock.exported.qr_data_uri')
+      && !dynBlock.includes('totpKnock.generated.qr_data_uri'));
+    ok('动态模式含三态入口、两步向导与只读概览结构',
+      dynBlock.includes("totpKnock.uiMode === 'unconfigured'")
+      && dynBlock.includes('@click="startTotpWizard()"')
+      && dynBlock.includes("totpKnock.uiMode === 'wizard'")
+      && dynBlock.includes("totpKnock.wizardStep === 1")
+      && dynBlock.includes("totpKnock.wizardStep === 2")
+      && dynBlock.includes('步骤 1：设置参数')
+      && dynBlock.includes('步骤 2：密钥与客户端二维码')
+      && dynBlock.includes('@click="cancelTotpWizard()"')
+      && dynBlock.includes('@click="saveTotpWizardStep1()"')
+      && dynBlock.includes('@click="finishTotpWizard()"')
+      && dynBlock.includes("totpKnock.uiMode === 'summary'")
+      && dynBlock.includes('@click="editTotpConfig()"')
+      && dynBlock.includes('1000-2999 · TCP 纯 SYN · 30 秒步长')
+      && dynBlock.includes('查看二维码 / 导出客户端')
+      && dynBlock.includes('iPhone PortKnock 扫码导入'));
+    const sumStart = dynBlock.indexOf("totpKnock.uiMode === 'summary'");
+    const sumEnd = dynBlock.indexOf('<!-- 二维码严格去重', sumStart);
+    const sumBlock = sumStart >= 0 && sumEnd > sumStart
+      ? dynBlock.slice(sumStart, sumEnd) : '';
+    ok('TOTP 只读概览态无输入框/下拉框且保留只读脚本预览',
+      sumBlock.length > 0
+      && !/<input\b|<select\b/.test(sumBlock)
+      && sumBlock.includes('修改配置')
+      && sumBlock.includes('密钥状态')
+      && sumBlock.includes('轮换线程状态')
+      && sumBlock.includes('<details'));
+    ok('向导与只读概览均保留下载按钮与 Validate 绑定（避免重复节点掩盖缺失）',
+      (dynBlock.match(/<span>下载 totp_knock_client\.py<\/span>/g) || []).length === 2
+      && sumBlock.includes('<span>下载 totp_knock_client.py</span>')
+      && sumBlock.includes('totpKnock.preview && totpKnock.preview.totp_code_6')
+      && (dynBlock.match(/totpKnock\.preview && totpKnock\.preview\.totp_code_6/g) || []).length >= 2);
+    ok('动态模式生成/导出/下载/复制/清空与二维码切换/去重辅助齐全',
+      dynBlock.includes('@click="generateTotpSecret()"')
+      && dynBlock.includes('@click="exportTotpClient()"')
+      && dynBlock.includes('@click="downloadTotpClient()"')
+      && dynBlock.includes('<span>下载 totp_knock_client.py</span>')
+      && dynBlock.includes('@click="copyTotpClientScript()"')
+      && dynBlock.includes('@click="clearGeneratedTotpSecret()"')
+      && dynBlock.includes('@click="toggleTotpQr()"')
+      && dynBlock.includes('重新生成密钥')
+      && dynBlock.includes('清空页面密钥与二维码显示')
+      && dynBlock.includes('x-model="totpKnock.generated.otpauth_uri"')
+      && dynBlock.includes('activeTotpOtpauthUri()')
+      && dynBlock.includes('activeTotpClientScript()'));
     ok('未保存改动提示与保存反馈位置齐全',
       knockBlock.includes('@input="markKnockDirty()"')
       && knockBlock.includes('@change="markKnockDirty()"')
@@ -827,6 +868,7 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && state.totpKnock.generated.totp_code_6 === '553056'
       && state.totpKnock.exported.client_script === scriptText
       && state.totpKnock.exported.otpauth_qr_data_uri === otpQr
+      && state.totpKnock.exported.qr_visible === true
       && state.totpKnock.keys_set === true);
     ok('generateTotpSecret 立即用新 preview/runtime 刷新端口/验证码/倒计时',
       state.totpKnock.preview
@@ -848,11 +890,11 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && state.totpKnock.exported.otpauth_uri === otpUri
       && state.totpKnock.exported.otpauth_qr_data_uri === otpQr
       && state.totpKnock.exported.totp_code_6 === '553056'
-      && state.totpKnock.exported.qr_visible === false);
+      && state.totpKnock.exported.qr_visible === true);
     state.toggleTotpQr();
-    ok('toggleTotpQr 切换显示', state.totpKnock.exported.qr_visible === true);
+    ok('toggleTotpQr 切换隐藏', state.totpKnock.exported.qr_visible === false);
     state.toggleTotpQr();
-    ok('toggleTotpQr 再次切换隐藏', state.totpKnock.exported.qr_visible === false);
+    ok('toggleTotpQr 再次切换显示', state.totpKnock.exported.qr_visible === true);
 
     sandbox.__copied.length = 0;
     await state.copyTotpClientScript();
@@ -945,6 +987,182 @@ const tick = () => new Promise(r => setTimeout(r, 0));
       && fb.state.totpKnock.generated.secret === secret);
   }
 
+  sec('5b. TOTP 三态向导、只读概览、防覆盖与二维码去重');
+  {
+    const { ctx, state } = makeState();
+    state.knockMode = 'draytek_totp';
+    state.totpKnock.generated = {
+      otpauth_qr_data_uri: 'otp-gen', qr_data_uri: 'ghost-gen',
+      otpauth_uri: 'otpauth://gen', client_script: 'gen-script',
+    };
+    state.totpKnock.exported = {
+      otpauth_qr_data_uri: 'otp-exp', qr_data_uri: 'ghost-exp',
+      otpauth_uri: 'otpauth://exp', client_script: 'exp-script',
+    };
+    ok('activeTotpQrUri 在 draytek_totp 只输出 otpauth 唯一二维码',
+      state.activeTotpQrUri() === 'otp-gen');
+    state.totpKnock.generated.otpauth_qr_data_uri = '';
+    ok('activeTotpQrUri 在 draytek_totp 回退 exported otpauth 二维码',
+      state.activeTotpQrUri() === 'otp-exp');
+    state.knockMode = 'ghost_4port';
+    ok('activeTotpQrUri 在 ghost_4port 只输出 totpknock 唯一二维码',
+      state.activeTotpQrUri() === 'ghost-gen');
+    state.totpKnock.generated.qr_data_uri = '';
+    ok('activeTotpQrUri 在 ghost_4port 回退 exported 二维码',
+      state.activeTotpQrUri() === 'ghost-exp');
+    ok('activeTotpOtpauthUri/activeTotpClientScript 去重回退顺序正确',
+      state.activeTotpOtpauthUri() === 'otpauth://gen'
+      && state.activeTotpClientScript() === 'gen-script'
+      && (() => {
+        state.totpKnock.generated.otpauth_uri = '';
+        state.totpKnock.generated.client_script = '';
+        return state.activeTotpOtpauthUri() === 'otpauth://exp'
+          && state.activeTotpClientScript() === 'exp-script';
+      })());
+
+    state.knockMode = 'ghost_4port';
+    state.savedKnockMode = 'ghost_4port';
+    state.totpKnock.keys_set = true;
+    state.selectKnockMode('draytek_totp');
+    ok('selectKnockMode 接受并切换到 draytek_totp',
+      state.knockMode === 'draytek_totp'
+      && state.totpKnock.mode === 'draytek_totp');
+
+    state.config.knock_enabled = true;
+    state.knockDirty = false;
+    state.knockMode = 'static';
+    state.applyTotpKnockData({
+      enabled: true, mode: 'draytek_totp', period: 30, window: 1,
+      port_min: 20000, port_max: 50000, prefix_port1: 5555, prefix_port2: 5556,
+      server: 'knock.example.com', keys_set: true, preview: null,
+      runtime: { running: true, last_error: '' },
+    });
+    ok('applyTotpKnockData 已配置且生效时进入 summary',
+      state.totpKnock.uiMode === 'summary'
+      && state.savedKnockMode === 'draytek_totp'
+      && state.knockMode === 'draytek_totp');
+    state.selectKnockMode('ghost_4port');
+    ok('selectKnockMode 切到待切换模式进入 unconfigured',
+      state.totpKnock.uiMode === 'unconfigured');
+    state.backToActiveKnockMode();
+    ok('backToActiveKnockMode 返回已配置生效模式进入 summary',
+      state.knockMode === 'draytek_totp' && state.totpKnock.uiMode === 'summary');
+
+    state.knockMode = 'ghost_4port';
+    state.savedKnockMode = 'ghost_4port';
+    state.totpKnock.keys_set = true;
+    state.totpKnock.uiMode = 'wizard';
+    state.totpKnock.wizardStep = 1;
+    state.totpKnock.period = 60;
+    state.totpKnock.window = 1;
+    state.totpKnock.port_min = 33333;
+    state.totpKnock.server = 'edit.example.com';
+    state.totpKnock.preview = null;
+    state.totpKnock.countdown = 0;
+    state.totpKnock.runtime = { running: false, last_error: '' };
+    state.applyTotpKnockData({
+      enabled: true, mode: 'ghost_4port', period: 30, window: 2,
+      port_min: 20000, port_max: 50000, prefix_port1: 5555, prefix_port2: 5556,
+      server: 'server.example.com', keys_set: true,
+      preview: { step: 1, remaining: 12,
+                 current_ports: [1, 2, 3, 4], totp_code_6: '123456' },
+      runtime: { running: true, last_error: '' },
+    });
+    ok('向导中 applyTotpKnockData 只刷新实时字段，不覆盖表单也不退出向导',
+      state.totpKnock.uiMode === 'wizard' && state.totpKnock.wizardStep === 1
+      && state.totpKnock.period === 60 && state.totpKnock.window === 1
+      && state.totpKnock.port_min === 33333
+      && state.totpKnock.server === 'edit.example.com'
+      && state.totpKnock.preview && state.totpKnock.preview.remaining === 12
+      && state.totpKnock.countdown === 12
+      && state.totpKnock.runtime.running === true);
+
+    state.totpKnock.uiMode = 'unconfigured';
+    state.knockMode = 'ghost_4port';
+    state.savedKnockMode = 'ghost_4port';
+    state.totpKnock.keys_set = true;
+    state.totpKnock.period = 60;
+    state.totpKnock.window = 1;
+    state.totpKnock.port_min = 20000;
+    state.totpKnock.port_max = 50000;
+    state.totpKnock.prefix_port1 = 5555;
+    state.totpKnock.prefix_port2 = 5556;
+    state.totpKnock.server = 'keep.example.com';
+    state.config.knock_protocol = 'tcp';
+    state.startTotpWizard();
+    ok('startTotpWizard 进入步骤 1 并保存完整快照',
+      state.totpKnock.uiMode === 'wizard' && state.totpKnock.wizardStep === 1
+      && state.totpKnock.editSnapshot
+      && state.totpKnock.editSnapshot.period === 60
+      && state.totpKnock.editSnapshot.port_min === 20000
+      && state.totpKnock.editSnapshot.server === 'keep.example.com'
+      && state.totpKnock.editSnapshot.knock_protocol === 'tcp');
+    state.totpKnock.period = 120;
+    state.totpKnock.window = 2;
+    state.totpKnock.port_min = 21000;
+    state.totpKnock.port_max = 51000;
+    state.totpKnock.prefix_port1 = 5560;
+    state.totpKnock.prefix_port2 = 5561;
+    state.totpKnock.server = 'changed.example.com';
+    state.config.knock_protocol = 'udp';
+    state.cancelTotpWizard();
+    ok('cancelTotpWizard 无损还原快照并回到 summary',
+      state.totpKnock.period === 60 && state.totpKnock.window === 1
+      && state.totpKnock.port_min === 20000 && state.totpKnock.port_max === 50000
+      && state.totpKnock.prefix_port1 === 5555 && state.totpKnock.prefix_port2 === 5556
+      && state.totpKnock.server === 'keep.example.com'
+      && state.config.knock_protocol === 'tcp'
+      && state.totpKnock.uiMode === 'summary'
+      && state.totpKnock.wizardStep === 1
+      && state.totpKnock.editSnapshot === null);
+
+    state.editTotpConfig();
+    ok('editTotpConfig 进入向导步骤 1 并拍快照',
+      state.totpKnock.uiMode === 'wizard' && state.totpKnock.wizardStep === 1
+      && state.totpKnock.editSnapshot !== null);
+    state.finishTotpWizard();
+    ok('finishTotpWizard 回到 summary 并清空快照',
+      state.totpKnock.uiMode === 'summary' && state.totpKnock.wizardStep === 1
+      && state.totpKnock.editSnapshot === null);
+
+    stubApi(ctx, { post: { '/api/totp-knock/config': {
+      data: {
+        enabled: true, mode: 'ghost_4port', period: 60, window: 1,
+        port_min: 20000, port_max: 50000,
+        prefix_port1: 5555, prefix_port2: 5556,
+        server: 'keep.example.com', keys_set: true, preview: null,
+        runtime: { running: false, last_error: '' },
+      },
+    } } });
+    state.knockMode = 'ghost_4port';
+    state.savedKnockMode = 'static';
+    state.totpKnock.uiMode = 'wizard';
+    state.totpKnock.wizardStep = 1;
+    state.totpKnock.keys_set = true;
+    state.totpKnock.period = 60;
+    state.totpKnock.window = 1;
+    state.totpKnock.port_min = 20000;
+    state.totpKnock.port_max = 50000;
+    state.totpKnock.prefix_port1 = 5555;
+    state.totpKnock.prefix_port2 = 5556;
+    state.totpKnock.server = 'keep.example.com';
+    const saveRet = await state.saveTotpKnockConfig();
+    ok('saveTotpKnockConfig 返回 true 且向导保存后仍留在向导态',
+      saveRet === true && state.totpKnock.uiMode === 'wizard'
+      && state.totpKnock.wizardStep === 1);
+    await state.saveTotpWizardStep1();
+    ok('saveTotpWizardStep1 保存成功后进入步骤 2 且更新生效模式',
+      state.totpKnock.uiMode === 'wizard'
+      && state.totpKnock.wizardStep === 2
+      && state.savedKnockMode === 'ghost_4port');
+    stubApi(ctx, { post: { '/api/totp-knock/config': Promise.reject(new Error('保存失败')) } });
+    state.totpKnock.wizardStep = 1;
+    await state.saveTotpWizardStep1();
+    ok('saveTotpWizardStep1 保存失败时停留在步骤 1',
+      state.totpKnock.uiMode === 'wizard' && state.totpKnock.wizardStep === 1
+      && state.totpKnock.error.includes('保存失败'));
+  }
+
   sec('6. 登出清理与防御');
   {
     const { ctx, state, sandbox } = makeState();
@@ -980,7 +1198,19 @@ const tick = () => new Promise(r => setTimeout(r, 0));
     };
     state.totpKnock.preview = { current_ports: [1, 2, 3, 4], totp_code_6: '553056' };
     state.totpKnock.countdown = 15;
+    state.totpKnock.uiMode = 'wizard';
+    state.totpKnock.wizardStep = 2;
+    state.totpKnock.editSnapshot = { period: 60 };
+    state.wg.uiMode = 'wizard';
+    state.wg.wizardStep = 2;
+    state.wg.editSnapshot = { port: 51820 };
     state.clearSensitiveState();
+    ok('clearSensitiveState 重置 wg 与 totpKnock 三态向导字段',
+      state.wg.uiMode === 'unconfigured' && state.wg.wizardStep === 1
+      && state.wg.editSnapshot === null
+      && state.totpKnock.uiMode === 'unconfigured'
+      && state.totpKnock.wizardStep === 1
+      && state.totpKnock.editSnapshot === null);
     ok('clearSensitiveState 清空 SPA 导出/生成明文与二维码',
       state.spa.generated.key_b64 === ''
       && state.spa.generated.fwknoprc === ''

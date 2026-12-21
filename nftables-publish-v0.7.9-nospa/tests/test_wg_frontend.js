@@ -75,6 +75,7 @@ function defaultWg() {
     enabled: false, interface: 'wg0', port: 51820,
     address: '10.66.0.1/24', endpoint: '', mtu: 1420, dns: '',
     access_mode: 'direct', allow_panel: true,
+    uiMode: 'unconfigured', wizardStep: 1, editSnapshot: null,
     peers: [], keys_set: false, server_public_key: '',
     env: { platform: '', wg_installed: false, ip_installed: false, ready: false, install_hint: '' },
     suggested_endpoint: '',
@@ -104,7 +105,28 @@ function makeState(overrides = {}) {
   };
   if (overrides.wg) st.wg = Object.assign(defaultWg(), overrides.wg);
   if (overrides.toasts) st.toasts = overrides.toasts;
+  bindMethod(st, 'isWgConfigured');
   return st;
+}
+
+function bindMethod(st, name, env = {}) {
+  const re = new RegExp('(async\\s+)?' + name + '\\s*\\(([^)]*)\\)\\s*\\{');
+  const m = re.exec(APP_JS);
+  if (!m) return false;
+  const isAsync = !!m[1];
+  const body = extractMethod(APP_JS, name);
+  const params = m[2];
+  const factory = new Function(
+    'api', 'unwrap', 'confirm', 'navigator', 'document', 'URL', 'Blob',
+    'return (' + (isAsync ? 'async ' : '') + 'function(' + params + ') {' + body + '});'
+  );
+  const inner = factory(
+    env.api || {}, env.unwrap || defaultUnwrap,
+    env.confirm || (() => true), env.navigator || {},
+    env.document || {}, env.URL || {}, env.Blob || function () {}
+  );
+  st[name] = function (...args) { return inner.apply(this, args); };
+  return true;
 }
 
 function runner(name, env = {}) {
@@ -209,10 +231,34 @@ function runner(name, env = {}) {
     && wgHtml.includes('x-model="wg.interface"')
     && wgHtml.includes('x-model.number="wg.mtu"')
     && wgHtml.includes('x-model="wg.dns"'));
-  check('保存按钮与「到防火墙规则页应用规则」提示存在',
-    wgHtml.includes('@click="saveWgConfig()"')
-    && wgHtml.includes('保存 WireGuard 配置')
+  check('向导保存按钮与「到防火墙规则页应用规则」提示存在',
+    wgHtml.includes('@click="saveWgWizardStep1(true)"')
+    && wgHtml.includes('@click="saveWgWizardStep1(false)"')
+    && wgHtml.includes('保存并进入下一步：添加设备')
+    && wgHtml.includes('保存修改并返回概览')
+    && wgHtml.includes('保存并继续添加设备')
     && wgHtml.includes('请到防火墙规则页点击应用规则使其生效'));
+  check('WG 未配置引导态含两步说明与开始配置按钮',
+    wgHtml.includes("wg.uiMode === 'unconfigured'")
+    && wgHtml.includes('@click="startWgWizard()"')
+    && wgHtml.includes('开始配置 WireGuard')
+    && wgHtml.includes('步骤 1：填写服务端参数并启用')
+    && wgHtml.includes('步骤 2：添加客户端设备并扫码导入'));
+  check('WG 向导态含两步进度条、取消与步骤切换',
+    wgHtml.includes("wg.uiMode === 'wizard'")
+    && wgHtml.includes('步骤 1：服务端参数')
+    && wgHtml.includes('步骤 2：添加客户端设备')
+    && wgHtml.includes('@click="cancelWgWizard()"')
+    && wgHtml.includes('@click="finishWgWizard()"')
+    && wgHtml.includes('上一步：修改服务端'));
+  check('WG 已配置只读概览态无表单控件且保留修改配置按钮',
+    wgHtml.includes("wg.uiMode === 'summary'")
+    && wgHtml.includes('@click="editWgConfig()"')
+    && wgHtml.includes('修改配置')
+    && wgHtml.includes("wg.status.running ? '运行中'")
+    && wgHtml.includes("wg.enabled ? '已启用' : '已停用'")
+    && wgHtml.includes('允许直连 5443 管理面板')
+    && wgHtml.includes('接口与虚拟网段'));
   check('设备表单只有备注名与访问模式，并有添加按钮',
     wgHtml.includes('x-model="wg.newPeer.name"')
     && wgHtml.includes('x-model="wg.newPeer.allowed_mode"')
@@ -289,8 +335,35 @@ function runner(name, env = {}) {
     && st.wg.status.enabled === true && st.wg.status.peers[0].online === true
     && st.wg.status.online_count === 1 && st.wg.status.peer_count === 1
     && st.wg.status.port === 51820);
-  check('loadWgConfig 完成后 loaded=true 且 loading=false',
-    st.wg.loaded === true && st.wg.loading === false);
+  check('loadWgConfig 完成后 loaded=true、loading=false 且已配置进入 summary',
+    st.wg.loaded === true && st.wg.loading === false && st.wg.uiMode === 'summary');
+
+  st = makeState();
+  fn = runner('loadWgConfig', {
+    api: { get: async () => ({ data: {
+      enabled: false, interface: 'wg0', port: 51820, address: '10.66.0.1/24',
+      endpoint: '', mtu: 1420, dns: '', access_mode: 'direct',
+      allow_panel: true, peers: [], keys_set: false,
+      env: {}, suggested_endpoint: '', runtime: {},
+    } }) },
+  });
+  await fn.call(st);
+  check('loadWgConfig 未配置时进入 unconfigured',
+    st.wg.uiMode === 'unconfigured' && st.wg.wizardStep === 1);
+
+  st = makeState({ wg: { uiMode: 'wizard', wizardStep: 2, editSnapshot: { port: 51820 } } });
+  st.wg.port = 37980;
+  fn = runner('loadWgConfig', {
+    api: { get: async () => ({ data: {
+      enabled: true, interface: 'wg0', port: 51820, address: '10.66.0.1/24',
+      endpoint: 'vpn.example.com', mtu: 1420, dns: '', access_mode: 'direct',
+      allow_panel: true, peers: [], keys_set: true,
+      env: {}, suggested_endpoint: '', runtime: {},
+    } }) },
+  });
+  await fn.call(st);
+  check('loadWgConfig 刷新时不把向导态踢回 summary',
+    st.wg.uiMode === 'wizard' && st.wg.wizardStep === 2);
 
   st = makeState();
   fn = runner('loadWgConfig', { api: { get: async () => { throw new Error('后端 500'); } } });
@@ -500,6 +573,88 @@ function runner(name, env = {}) {
   });
   await fn.call(st);
   check('copyWgClientConf 复制弹窗里的配置明文', copied === 'CONF-TEXT');
+
+  sec('12. 真跑：WG 三态向导、只读概览与取消还原');
+  st = makeState();
+  bindMethod(st, 'isWgConfigured');
+  bindMethod(st, 'snapshotWgForm');
+  bindMethod(st, 'startWgWizard');
+  bindMethod(st, 'editWgConfig');
+  bindMethod(st, 'cancelWgWizard');
+  bindMethod(st, 'finishWgWizard');
+  bindMethod(st, 'saveWgWizardStep1');
+  check('isWgConfigured 判定启用/地址/设备三种已配置来源',
+    st.isWgConfigured() === false
+    && (() => { st.wg.endpoint = '  '; return st.isWgConfigured() === false; })()
+    && (() => { st.wg.endpoint = 'vpn.example.com'; return st.isWgConfigured() === true; })()
+    && (() => { st.wg.endpoint = ''; st.wg.peers = [{ id: 'p1' }]; return st.isWgConfigured() === true; })()
+    && (() => { st.wg.peers = []; st.wg.enabled = true; return st.isWgConfigured() === true; })());
+
+  st = makeState({ wg: { enabled: false, endpoint: '', peers: [] } });
+  ['isWgConfigured', 'snapshotWgForm', 'startWgWizard', 'cancelWgWizard']
+    .forEach(n => bindMethod(st, n));
+  st.wg.port = 51820;
+  st.startWgWizard();
+  check('startWgWizard 拍快照、默认启用并进入步骤 1',
+    st.wg.uiMode === 'wizard' && st.wg.wizardStep === 1
+    && st.wg.enabled === true && st.wg.editSnapshot
+    && st.wg.editSnapshot.enabled === false && st.wg.editSnapshot.port === 51820);
+  st.wg.port = 37980;
+  st.wg.endpoint = 'changed.example.com';
+  st.wg.access_mode = 'knock_required';
+  st.cancelWgWizard();
+  check('cancelWgWizard 还原快照并退回 unconfigured',
+    st.wg.uiMode === 'unconfigured' && st.wg.wizardStep === 1
+    && st.wg.enabled === false && st.wg.port === 51820
+    && st.wg.endpoint === '' && st.wg.access_mode === 'direct'
+    && st.wg.editSnapshot === null);
+
+  st = makeState({ wg: { enabled: true, endpoint: 'vpn.example.com', peers: [{ id: 'p1' }], uiMode: 'summary' } });
+  ['isWgConfigured', 'snapshotWgForm', 'editWgConfig', 'cancelWgWizard']
+    .forEach(n => bindMethod(st, n));
+  st.wg.port = 51820;
+  st.editWgConfig();
+  check('editWgConfig 进入步骤 1 并拍快照',
+    st.wg.uiMode === 'wizard' && st.wg.wizardStep === 1
+    && st.wg.editSnapshot && st.wg.editSnapshot.port === 51820);
+  st.wg.port = 37980;
+  st.cancelWgWizard();
+  check('修改后取消还原为原值并回到 summary',
+    st.wg.port === 51820 && st.wg.uiMode === 'summary'
+    && st.wg.editSnapshot === null);
+
+  st = makeState({ wg: { enabled: true, peers: [], uiMode: 'wizard', wizardStep: 1 } });
+  ['saveWgWizardStep1'].forEach(n => bindMethod(st, n));
+  st.saveWgConfig = async () => true;
+  st.wg.enabled = true;
+  await st.saveWgWizardStep1(true);
+  check('saveWgWizardStep1(true) 保存成功且启用时进入步骤 2',
+    st.wg.uiMode === 'wizard' && st.wg.wizardStep === 2);
+  st.saveWgConfig = async () => false;
+  st.wg.wizardStep = 1;
+  await st.saveWgWizardStep1(true);
+  check('saveWgWizardStep1 保存失败时停留在步骤 1',
+    st.wg.uiMode === 'wizard' && st.wg.wizardStep === 1);
+
+  st = makeState({ wg: { enabled: true, peers: [{ id: 'p1' }], uiMode: 'wizard', wizardStep: 1 } });
+  bindMethod(st, 'saveWgWizardStep1');
+  st.saveWgConfig = async () => true;
+  await st.saveWgWizardStep1(false);
+  check('已有设备时保存修改直接回到 summary 且保留设备',
+    st.wg.uiMode === 'summary' && st.wg.wizardStep === 1
+    && st.wg.peers.length === 1 && st.wg.editSnapshot === null);
+
+  st = makeState({ wg: { uiMode: 'wizard', wizardStep: 2, editSnapshot: { port: 1 } } });
+  bindMethod(st, 'finishWgWizard');
+  st.finishWgWizard();
+  check('finishWgWizard 进入只读 summary 并清空快照',
+    st.wg.uiMode === 'summary' && st.wg.wizardStep === 1 && st.wg.editSnapshot === null);
+  check('只读概览态 HTML 服务端卡片不包含输入框或下拉框', (() => {
+    const start = INDEX_HTML.indexOf("x-show=\"wg.uiMode === 'summary'\" class=\"bg-gray-50");
+    const end = INDEX_HTML.indexOf('客户端设备管理卡片', start);
+    const block = start >= 0 && end > start ? INDEX_HTML.slice(start, end) : '';
+    return block.length > 0 && !/<input\b|<select\b|<textarea\b/.test(block);
+  })());
 
   console.log('\n' + '='.repeat(70));
   console.log('合计: PASS ' + PASS.length + ' / FAIL ' + FAIL.length);

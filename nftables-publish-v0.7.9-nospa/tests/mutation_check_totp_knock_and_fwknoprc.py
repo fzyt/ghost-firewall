@@ -852,20 +852,83 @@ MUTATIONS = [
      )]),
 
     # ── frontend/index.html：卡片文案、二维码绑定与按钮 ────────────
+    ('F39 applyTotpKnockData 向导编辑期间不再保护表单（直接覆盖并退出向导）',
+     APP_JS, [(
+         """      // 向导编辑期间仅刷新实时只读字段，不覆盖表单、不退出向导
+      if (this.totpKnock.uiMode === 'wizard') {""",
+         """      if (false) {""",
+     )]),
+    ('F40 activeTotpQrUri 在 draytek_totp 返回 totpknock 二维码',
+     APP_JS, [(
+         """      if (this.knockMode === 'draytek_totp') {
+        return g.otpauth_qr_data_uri || e.otpauth_qr_data_uri || '';
+      }""",
+         """      if (this.knockMode === 'draytek_totp') {
+        return g.qr_data_uri || e.qr_data_uri || '';
+      }""",
+     )]),
+    ('F41 activeTotpQrUri 在 ghost_4port 返回 otpauth 二维码',
+     APP_JS, [(
+         """      if (this.knockMode === 'ghost_4port') {
+        return g.qr_data_uri || e.qr_data_uri || '';
+      }""",
+         """      if (this.knockMode === 'ghost_4port') {
+        return g.otpauth_qr_data_uri || e.otpauth_qr_data_uri || '';
+      }""",
+     )]),
+    ('F42 startTotpWizard 不保存编辑快照（取消无法还原）',
+     APP_JS, [(
+         """    startTotpWizard() {
+      this.totpKnock.editSnapshot = this.snapshotTotpForm();""",
+         """    startTotpWizard() {
+      this.totpKnock.editSnapshot = null;""",
+     )]),
+    ('F43 cancelTotpWizard 不还原本地编辑值',
+     APP_JS, [(
+         """      if (s) {
+        this.totpKnock.period = s.period;""",
+         """      if (false) {
+        this.totpKnock.period = s.period;""",
+     )]),
+    ('F44 saveTotpWizardStep1 保存成功也不推进到步骤 2',
+     APP_JS, [(
+         """      const ok = await this.saveTotpKnockConfig();
+      if (ok) this.totpKnock.wizardStep = 2;""",
+         """      const ok = await this.saveTotpKnockConfig();
+      if (ok) this.totpKnock.wizardStep = 1;""",
+     )]),
+    ('F45 selectKnockMode 待切换时不进入 unconfigured 引导态',
+     APP_JS, [(
+         """        if (this.totpKnock.uiMode !== 'wizard') {
+          this.totpKnock.uiMode = this.totpSummaryReady() ? 'summary' : 'unconfigured';
+        }
+      }
+      this.knockDirty = (mode !== this.savedKnockMode) || this.knockDirty;""",
+         """        if (false) {
+          this.totpKnock.uiMode = this.totpSummaryReady() ? 'summary' : 'unconfigured';
+        }
+      }
+      this.knockDirty = (mode !== this.savedKnockMode) || this.knockDirty;""",
+     )]),
+
     ('H1 顶部总览条端口敲门摘要绑定错方法',
      INDEX_HTML, [(
          '<div class="text-sm font-medium mt-1" x-text="knockModeSummary()"></div>',
          '<div class="text-sm font-medium mt-1" x-text="spaSummary()"></div>',
      )]),
-    ('H2 TOTP 二维码改成 x-html 注入',
+    ('H2 唯一 TOTP 二维码改成 x-html 注入',
      INDEX_HTML, [(
-         '              <img :src="totpKnock.generated.qr_data_uri" alt="TOTP 动态敲门离线二维码"',
-         '              <img x-html="totpKnock.generated.qr_data_uri" alt="TOTP 动态敲门离线二维码"',
+         '                <img :src="activeTotpQrUri()" alt="TOTP 动态敲门离线二维码"',
+         '                <img x-html="activeTotpQrUri()" alt="TOTP 动态敲门离线二维码"',
      )]),
     ('H3 TOTP 下载按钮文案改掉',
      INDEX_HTML, [(
-         '              <span>下载 totp_knock_client.py</span>',
-         '              <span>下载客户端</span>',
+         '                <button type="button" @click="downloadTotpClient()" :disabled="totpKnock.exporting"\n'
+         '                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">\n'
+         '                  <span>下载 totp_knock_client.py</span>',
+         '                <button type="button" @click="downloadTotpClient()" :disabled="totpKnock.exporting"\n'
+         '                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">\n'
+         '                  <span>下载客户端</span>',
      )]),
     ('H4 SPA 导出按钮不再按 keys_set 显示',
      INDEX_HTML, [(
@@ -884,8 +947,8 @@ MUTATIONS = [
      )]),
     ('H7 TOTP 周期下拉绑定错字段',
      INDEX_HTML, [(
-         '              <select x-model.number="totpKnock.period"',
-         '              <select x-model.number="totpKnock.periods"',
+         '                      <select x-model.number="totpKnock.period"',
+         '                      <select x-model.number="totpKnock.periods"',
      )]),
     ('H8 SPA 子标签点击跳到端口敲门',
      INDEX_HTML, [(
@@ -897,15 +960,21 @@ MUTATIONS = [
          "            <button type=\"button\" @click=\"selectKnockMode('draytek_totp')\"",
          "            <button type=\"button\" @click=\"selectKnockMode('ghost_4port')\"",
      )]),
-    ('H10 DrayTek otpauth 二维码改成 x-html 注入',
+    ('H10 唯一二维码节点不走 activeTotpQrUri 去重（直接绑定 exported otpauth）',
      INDEX_HTML, [(
-         '<img :src="totpKnock.exported.otpauth_qr_data_uri" alt="DrayTek TOTP otpauth 离线二维码"',
-         '<img x-html="totpKnock.exported.otpauth_qr_data_uri" alt="DrayTek TOTP otpauth 离线二维码"',
+         '                <img :src="activeTotpQrUri()" alt="TOTP 动态敲门离线二维码"',
+         '                <img :src="totpKnock.exported.otpauth_qr_data_uri" alt="TOTP 动态敲门离线二维码"',
      )]),
     ('H11 Validate 验证码绑定错字段',
      INDEX_HTML, [(
-         "x-text=\"totpKnock.preview && totpKnock.preview.totp_code_6 ? totpKnock.preview.totp_code_6 : '------'\"",
-         "x-text=\"totpKnock.preview && totpKnock.preview.step ? totpKnock.preview.step : '------'\"",
+         "                <div x-show=\"knockMode === 'draytek_totp'\" class=\"space-y-1\">\n"
+         "                  <div>实时 Validate 验证码（6 位）：\n"
+         "                    <span class=\"font-mono text-base font-semibold text-gray-900 tracking-widest\"\n"
+         "                      x-text=\"totpKnock.preview && totpKnock.preview.totp_code_6 ? totpKnock.preview.totp_code_6 : '------'\"></span>",
+         "                <div x-show=\"knockMode === 'draytek_totp'\" class=\"space-y-1\">\n"
+         "                  <div>实时 Validate 验证码（6 位）：\n"
+         "                    <span class=\"font-mono text-base font-semibold text-gray-900 tracking-widest\"\n"
+         "                      x-text=\"totpKnock.preview && totpKnock.preview.step ? totpKnock.preview.step : '------'\"></span>",
      )]),
     ('H12 前置端口 2 输入框绑定到 prefix_port1',
      INDEX_HTML, [(

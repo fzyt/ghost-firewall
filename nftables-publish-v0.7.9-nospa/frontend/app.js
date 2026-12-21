@@ -278,6 +278,9 @@ function app() {
         filename: 'totp_knock_client.py', qr_data_uri: '', qr_visible: false,
         otpauth_uri: '', otpauth_qr_data_uri: '', totp_code_6: '',
       },
+      uiMode: 'unconfigured',
+      wizardStep: 1,
+      editSnapshot: null,
     },
     // WireGuard VPN（/api/wg/*）。qrModal 里的客户端配置是明文，
     // 登出时由 clearSensitiveState() 一并清空。
@@ -298,6 +301,9 @@ function app() {
       dns: '',
       access_mode: 'direct',
       allow_panel: true,
+      uiMode: 'unconfigured',
+      wizardStep: 1,
+      editSnapshot: null,
       peers: [],
       keys_set: false,
       server_public_key: '',
@@ -823,6 +829,9 @@ function app() {
           shadowrocket_uri: '', shadowrocket_qr_data_uri: '',
           shadowrocket_rules: '', shadowrocket_fields: null,
         };
+        this.wg.uiMode = 'unconfigured';
+        this.wg.wizardStep = 1;
+        this.wg.editSnapshot = null;
       }
       if (this.spa) {
         this.spa.generated = {
@@ -850,6 +859,9 @@ function app() {
         this.totpKnock.preview = null;
         this.totpKnock.preview_expires_at = 0;
         this.totpKnock.countdown = 0;
+        this.totpKnock.uiMode = 'unconfigured';
+        this.totpKnock.wizardStep = 1;
+        this.totpKnock.editSnapshot = null;
       }
       this.savedKnockMode = 'static';
       this.knockDirty = false;
@@ -2715,11 +2727,20 @@ function app() {
       if ((this.savedKnockMode === 'ghost_4port' || this.savedKnockMode === 'draytek_totp')
           && this.totpKnock) {
         this.totpKnock.mode = this.savedKnockMode;
+        if (this.totpKnock.uiMode !== 'wizard') {
+          this.totpKnock.uiMode = this.totpSummaryReady() ? 'summary' : 'unconfigured';
+        }
       }
       this.knockMessage = '';
       if (!this.isScopeDirty || !this.isScopeDirty('knock')) {
         this.knockDirty = false;
       }
+    },
+
+    totpSummaryReady() {
+      return (this.knockMode === 'ghost_4port' || this.knockMode === 'draytek_totp')
+        && this.savedKnockMode === this.knockMode
+        && !!(this.totpKnock && this.totpKnock.keys_set);
     },
 
     spaSummary() {
@@ -2740,6 +2761,9 @@ function app() {
       this.knockMode = mode;
       if (this.totpKnock && (mode === 'ghost_4port' || mode === 'draytek_totp')) {
         this.totpKnock.mode = mode;
+        if (this.totpKnock.uiMode !== 'wizard') {
+          this.totpKnock.uiMode = this.totpSummaryReady() ? 'summary' : 'unconfigured';
+        }
       }
       this.knockDirty = (mode !== this.savedKnockMode) || this.knockDirty;
       this.knockMessage = '';
@@ -2974,6 +2998,23 @@ function app() {
 
     applyTotpKnockData(d) {
       const data = d || {};
+      // 向导编辑期间仅刷新实时只读字段，不覆盖表单、不退出向导
+      if (this.totpKnock.uiMode === 'wizard') {
+        this.totpKnock.suggested_server = data.suggested_server || '';
+        this.totpKnock.keys_set = !!data.keys_set;
+        this.totpKnock.runtime = data.runtime || null;
+        this.totpKnock.preview = data.preview || null;
+        if (this.totpKnock.preview) {
+          const rem = Number(this.totpKnock.preview.remaining || 0);
+          this.totpKnock.countdown = rem > 0 ? rem : 0;
+          this.totpKnock.preview_expires_at = Date.now() + Math.max(0, rem) * 1000;
+        } else {
+          this.totpKnock.countdown = 0;
+          this.totpKnock.preview_expires_at = 0;
+        }
+        this.startTotpTimer();
+        return;
+      }
       this.totpKnock.enabled = !!data.enabled;
       this.totpKnock.mode = data.mode === 'draytek_totp' ? 'draytek_totp' : 'ghost_4port';
       const period = Number(data.period);
@@ -3003,7 +3044,88 @@ function app() {
         this.totpKnock.countdown = 0;
         this.totpKnock.preview_expires_at = 0;
       }
+      this.totpKnock.uiMode = this.totpSummaryReady() ? 'summary' : 'unconfigured';
       this.startTotpTimer();
+    },
+
+    snapshotTotpForm() {
+      return {
+        period: this.totpKnock.period,
+        window: this.totpKnock.window,
+        port_min: this.totpKnock.port_min,
+        port_max: this.totpKnock.port_max,
+        prefix_port1: this.totpKnock.prefix_port1,
+        prefix_port2: this.totpKnock.prefix_port2,
+        server: this.totpKnock.server,
+        knock_protocol: (this.config && this.config.knock_protocol) || 'udp',
+      };
+    },
+
+    startTotpWizard() {
+      this.totpKnock.editSnapshot = this.snapshotTotpForm();
+      this.totpKnock.mode = this.knockMode === 'draytek_totp' ? 'draytek_totp' : 'ghost_4port';
+      this.totpKnock.uiMode = 'wizard';
+      this.totpKnock.wizardStep = 1;
+    },
+
+    editTotpConfig() {
+      this.totpKnock.editSnapshot = this.snapshotTotpForm();
+      this.totpKnock.mode = this.knockMode === 'draytek_totp' ? 'draytek_totp' : 'ghost_4port';
+      this.totpKnock.uiMode = 'wizard';
+      this.totpKnock.wizardStep = 1;
+    },
+
+    cancelTotpWizard() {
+      const s = this.totpKnock.editSnapshot;
+      if (s) {
+        this.totpKnock.period = s.period;
+        this.totpKnock.window = s.window;
+        this.totpKnock.port_min = s.port_min;
+        this.totpKnock.port_max = s.port_max;
+        this.totpKnock.prefix_port1 = s.prefix_port1;
+        this.totpKnock.prefix_port2 = s.prefix_port2;
+        this.totpKnock.server = s.server;
+        if (this.config) this.config.knock_protocol = s.knock_protocol;
+      }
+      this.totpKnock.editSnapshot = null;
+      this.totpKnock.wizardStep = 1;
+      this.totpKnock.uiMode = this.totpSummaryReady() ? 'summary' : 'unconfigured';
+    },
+
+    finishTotpWizard() {
+      this.totpKnock.editSnapshot = null;
+      this.totpKnock.wizardStep = 1;
+      this.totpKnock.uiMode = 'summary';
+    },
+
+    async saveTotpWizardStep1() {
+      const ok = await this.saveTotpKnockConfig();
+      if (ok) this.totpKnock.wizardStep = 2;
+    },
+
+    // 动态模式二维码去重：同一时刻只暴露唯一一张对应协议的离线二维码
+    activeTotpQrUri() {
+      const g = (this.totpKnock && this.totpKnock.generated) || {};
+      const e = (this.totpKnock && this.totpKnock.exported) || {};
+      if (this.knockMode === 'draytek_totp') {
+        return g.otpauth_qr_data_uri || e.otpauth_qr_data_uri || '';
+      }
+      if (this.knockMode === 'ghost_4port') {
+        return g.qr_data_uri || e.qr_data_uri || '';
+      }
+      return '';
+    },
+
+    activeTotpOtpauthUri() {
+      const g = (this.totpKnock && this.totpKnock.generated) || {};
+      const e = (this.totpKnock && this.totpKnock.exported) || {};
+      return g.otpauth_uri || e.otpauth_uri || '';
+    },
+
+    activeTotpClientScript() {
+      const g = (this.totpKnock && this.totpKnock.generated) || {};
+      const e = (this.totpKnock && this.totpKnock.exported) || {};
+      return g.client_script || e.client_script || '';
     },
 
     async loadTotpKnockConfig() {
@@ -3020,7 +3142,7 @@ function app() {
     },
 
     async saveTotpKnockConfig() {
-      if (this.totpKnock.saving) return;
+      if (this.totpKnock.saving) return false;
       this.totpKnock.saving = true;
       this.totpKnock.error = '';
       this.totpKnock.message = '';
@@ -3045,12 +3167,20 @@ function app() {
         this.config.knock_enabled = true;
         if (this.savedConfig) this.savedConfig.knock_enabled = true;
         this.applyTotpKnockData(unwrap(r) || {});
+        if (this.totpKnock.uiMode === 'wizard') {
+          this.savedKnockMode = mode;
+          this.knockMode = mode;
+        } else {
+          this.totpKnock.uiMode = this.totpSummaryReady() ? 'summary' : 'unconfigured';
+        }
         this.totpKnock.message = '保存成功：TOTP 配置已保存，请到「防火墙规则」页点击「应用规则」后生效';
         this.knockMessage = this.totpKnock.message;
         this.showToast('TOTP 配置已保存', 'success');
+        return true;
       } catch (e) {
         this.totpKnock.error = e.message || '保存 TOTP 配置失败';
         this.showToast(this.totpKnock.error, 'error');
+        return false;
       } finally {
         this.totpKnock.saving = false;
       }
@@ -3082,7 +3212,7 @@ function app() {
           client_uri: d.client_uri || '',
           filename: d.filename || 'totp_knock_client.py',
           qr_data_uri: d.qr_data_uri || '',
-          qr_visible: false,
+          qr_visible: true,
           otpauth_uri: d.otpauth_uri || '',
           otpauth_qr_data_uri: d.otpauth_qr_data_uri || '',
           totp_code_6: d.totp_code_6 || '',
@@ -3128,7 +3258,7 @@ function app() {
           client_uri: d.client_uri || '',
           filename: d.filename || 'totp_knock_client.py',
           qr_data_uri: d.qr_data_uri || '',
-          qr_visible: false,
+          qr_visible: true,
           otpauth_uri: d.otpauth_uri || '',
           otpauth_qr_data_uri: d.otpauth_qr_data_uri || '',
           totp_code_6: d.totp_code_6 || '',
@@ -3248,6 +3378,9 @@ function app() {
             error: d.runtime.error || '',
           };
         }
+        if (this.wg.uiMode !== 'wizard') {
+          this.wg.uiMode = this.isWgConfigured() ? 'summary' : 'unconfigured';
+        }
         this.wg.loaded = true;
       } catch (e) {
         this.wg.error = e.message || '读取 WireGuard 配置失败';
@@ -3287,8 +3420,77 @@ function app() {
       this.wg.endpoint = this.wg.suggested_endpoint;
     },
 
+    isWgConfigured() {
+      return !!(this.wg.enabled
+        || (this.wg.endpoint && String(this.wg.endpoint).trim())
+        || (this.wg.peers && this.wg.peers.length > 0));
+    },
+
+    snapshotWgForm() {
+      return {
+        enabled: !!this.wg.enabled,
+        interface: this.wg.interface,
+        port: this.wg.port,
+        address: this.wg.address,
+        endpoint: this.wg.endpoint,
+        mtu: this.wg.mtu,
+        dns: this.wg.dns,
+        access_mode: this.wg.access_mode,
+        allow_panel: !!this.wg.allow_panel,
+      };
+    },
+
+    startWgWizard() {
+      this.wg.editSnapshot = this.snapshotWgForm();
+      this.wg.enabled = true;
+      this.wg.uiMode = 'wizard';
+      this.wg.wizardStep = 1;
+    },
+
+    editWgConfig() {
+      this.wg.editSnapshot = this.snapshotWgForm();
+      this.wg.uiMode = 'wizard';
+      this.wg.wizardStep = 1;
+    },
+
+    cancelWgWizard() {
+      const s = this.wg.editSnapshot;
+      if (s) {
+        this.wg.enabled = s.enabled;
+        this.wg.interface = s.interface;
+        this.wg.port = s.port;
+        this.wg.address = s.address;
+        this.wg.endpoint = s.endpoint;
+        this.wg.mtu = s.mtu;
+        this.wg.dns = s.dns;
+        this.wg.access_mode = s.access_mode;
+        this.wg.allow_panel = s.allow_panel;
+      }
+      this.wg.editSnapshot = null;
+      this.wg.wizardStep = 1;
+      this.wg.uiMode = this.isWgConfigured() ? 'summary' : 'unconfigured';
+    },
+
+    async saveWgWizardStep1(goNext) {
+      const ok = await this.saveWgConfig();
+      if (!ok) return;
+      if (goNext && this.wg.enabled) {
+        this.wg.wizardStep = 2;
+      } else {
+        this.wg.editSnapshot = null;
+        this.wg.wizardStep = 1;
+        this.wg.uiMode = 'summary';
+      }
+    },
+
+    finishWgWizard() {
+      this.wg.editSnapshot = null;
+      this.wg.wizardStep = 1;
+      this.wg.uiMode = 'summary';
+    },
+
     async saveWgConfig() {
-      if (this.wg.saving) return;
+      if (this.wg.saving) return false;
       this.wg.saving = true;
       this.wg.error = '';
       this.wg.message = '';
@@ -3315,9 +3517,11 @@ function app() {
         this.showToast(d.warning ? 'WireGuard 配置已保存（有提示）' : 'WireGuard 配置已保存',
           d.warning ? 'warning' : 'success');
         await this.loadWgStatus();
+        return true;
       } catch (e) {
         this.wg.error = e.message || '保存 WireGuard 配置失败';
         this.showToast(this.wg.error, 'error');
+        return false;
       } finally {
         this.wg.saving = false;
       }

@@ -1109,218 +1109,353 @@
                   : '启用后敲门端口按密钥与时间窗自动轮换，替代固定 4 端口；支持 TCP/UDP 与邮件/Webhook 通知。'"></p>
             </div>
 
-            <!-- ghost_4port 配置 -->
-            <div x-show="knockMode === 'ghost_4port'" class="space-y-4">
-              <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
-                <div>
-                  <label class="block text-sm font-medium mb-1">轮换周期</label>
-                  <select x-model.number="totpKnock.period" @change="markKnockDirty()"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-                    <option value="30">30 秒</option>
-                    <option value="60">60 秒</option>
-                    <option value="120">120 秒</option>
-                  </select>
-                  <p class="text-xs text-gray-500 mt-1">仅支持 30 / 60 / 120 秒</p>
+            <!-- 未配置 / 待切换引导态 -->
+            <div x-show="totpKnock.uiMode === 'unconfigured'" class="bg-white border rounded p-4 space-y-3">
+              <p class="text-sm text-gray-700"
+                x-text="knockMode === 'draytek_totp'
+                  ? '尚未配置 iOS PortKnock（DrayTek TOTP）：两步完成参数设置与密钥生成，生成后用 iPhone PortKnock 扫码导入。'
+                  : '尚未配置 TOTP 全动态端口敲门：两步完成参数设置与密钥生成，生成后用离线二维码或客户端脚本敲门。'"></p>
+              <button type="button" @click="startTotpWizard()"
+                class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 transition-colors">
+                <span x-text="knockMode === 'draytek_totp' ? '开始配置 iOS PortKnock' : '开始配置 TOTP 动态敲门'"></span>
+              </button>
+            </div>
+
+            <!-- 分步向导态 -->
+            <div x-show="totpKnock.uiMode === 'wizard'" class="bg-white border rounded p-4 space-y-4">
+              <div class="flex items-center justify-between gap-3">
+                <div class="flex items-center gap-2 text-xs flex-wrap">
+                  <span :class="totpKnock.wizardStep === 1 ? 'text-black font-medium' : 'text-gray-400'">步骤 1：设置参数</span>
+                  <span class="text-gray-300">→</span>
+                  <span :class="totpKnock.wizardStep === 2 ? 'text-black font-medium' : 'text-gray-400'">步骤 2：密钥与客户端二维码</span>
                 </div>
-                <div>
-                  <label class="block text-sm font-medium mb-1">容忍窗口</label>
-                  <select x-model.number="totpKnock.window" @change="markKnockDirty()"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-                    <option value="0">0（仅当前窗口）</option>
-                    <option value="1">1（当前与前后各 1 步）</option>
-                    <option value="2">2（当前与前后各 2 步）</option>
-                  </select>
-                  <p class="text-xs text-gray-500 mt-1">容忍客户端时钟小幅漂移</p>
+                <button type="button" @click="cancelTotpWizard()"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">取消</button>
+              </div>
+
+              <!-- 步骤 1：参数 -->
+              <div x-show="totpKnock.wizardStep === 1" class="space-y-4">
+                <div x-show="knockMode === 'ghost_4port'" class="space-y-4">
+                  <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                    <div>
+                      <label class="block text-sm font-medium mb-1">轮换周期</label>
+                      <select x-model.number="totpKnock.period" @change="markKnockDirty()"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                        <option value="30">30 秒</option>
+                        <option value="60">60 秒</option>
+                        <option value="120">120 秒</option>
+                      </select>
+                      <p class="text-xs text-gray-500 mt-1">仅支持 30 / 60 / 120 秒</p>
+                    </div>
+                    <div>
+                      <label class="block text-sm font-medium mb-1">容忍窗口</label>
+                      <select x-model.number="totpKnock.window" @change="markKnockDirty()"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                        <option value="0">0（仅当前窗口）</option>
+                        <option value="1">1（当前与前后各 1 步）</option>
+                        <option value="2">2（当前与前后各 2 步）</option>
+                      </select>
+                      <p class="text-xs text-gray-500 mt-1">容忍客户端时钟小幅漂移</p>
+                    </div>
+                    <div>
+                      <label class="block text-sm font-medium mb-1">起始端口</label>
+                      <input type="number" x-model.number="totpKnock.port_min" min="1024" max="65535"
+                        @input="markKnockDirty()"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                    </div>
+                    <div>
+                      <label class="block text-sm font-medium mb-1">结束端口</label>
+                      <input type="number" x-model.number="totpKnock.port_max" min="1024" max="65535"
+                        @input="markKnockDirty()"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                    </div>
+                  </div>
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <label class="block text-sm font-medium mb-1">敲门协议</label>
+                      <select x-model="config.knock_protocol" @change="markKnockDirty()"
+                        class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
+                        <option value="udp">UDP（默认）</option>
+                        <option value="tcp">TCP（仅匹配 SYN 包，不回响应）</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="block text-sm font-medium mb-1">服务器地址（域名或公网 IP）</label>
+                      <input type="text" x-model.trim="totpKnock.server" @input="markKnockDirty()"
+                        :placeholder="totpKnock.suggested_server || 'knock.example.com 或 203.0.113.10'"
+                        autocomplete="off" spellcheck="false"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                      <p class="text-xs text-gray-500 mt-1">用于导出客户端脚本的默认 --host；留空时需在客户端用 --host 指定</p>
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label class="block text-sm font-medium mb-1">起始端口</label>
-                  <input type="number" x-model.number="totpKnock.port_min" min="1024" max="65535"
-                    @input="markKnockDirty()"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+
+                <div x-show="knockMode === 'draytek_totp'" class="space-y-4">
+                  <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                    <div>
+                      <label class="block text-sm font-medium mb-1">前置固定端口 1</label>
+                      <input type="number" x-model.number="totpKnock.prefix_port1" min="1024" max="65535"
+                        @input="markKnockDirty()"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                    </div>
+                    <div>
+                      <label class="block text-sm font-medium mb-1">前置固定端口 2</label>
+                      <input type="number" x-model.number="totpKnock.prefix_port2" min="1024" max="65535"
+                        @input="markKnockDirty()"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                    </div>
+                    <div>
+                      <label class="block text-sm font-medium mb-1">容忍窗口</label>
+                      <select x-model.number="totpKnock.window" @change="markKnockDirty()"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                        <option value="0">0（仅当前窗口）</option>
+                        <option value="1">1（当前与前后各 1 步）</option>
+                        <option value="2">2（当前与前后各 2 步）</option>
+                      </select>
+                      <p class="text-xs text-gray-500 mt-1">步长固定 30 秒（RFC 6238）</p>
+                    </div>
+                    <div>
+                      <label class="block text-sm font-medium mb-1">服务器地址（域名或公网 IP）</label>
+                      <input type="text" x-model.trim="totpKnock.server" @input="markKnockDirty()"
+                        :placeholder="totpKnock.suggested_server || 'knock.example.com 或 203.0.113.10'"
+                        autocomplete="off" spellcheck="false"
+                        class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                    </div>
+                  </div>
+                  <div class="bg-blue-50 border border-blue-200 rounded p-3 text-xs text-blue-800 space-y-1">
+                    <p>iOS PortKnock（DrayTek TOTP）固定使用 TCP 纯 SYN（flags=0x02，无载荷）按顺序发送 4 个端口，步长固定 30 秒、6 位十进制码。</p>
+                    <p>前置固定端口必须避开 1000-2999 动态端口段（以及 5443 / 面板 / 认证 / SPA 端口）。默认 5555、5556。</p>
+                  </div>
                 </div>
-                <div>
-                  <label class="block text-sm font-medium mb-1">结束端口</label>
-                  <input type="number" x-model.number="totpKnock.port_max" min="1024" max="65535"
-                    @input="markKnockDirty()"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+
+                <div class="flex items-center gap-3 flex-wrap">
+                  <button type="button" @click="saveTotpWizardStep1()" :disabled="totpKnock.saving"
+                    class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+                    <span x-text="totpKnock.saving ? '保存中...' : '保存参数并进入下一步'"></span>
+                  </button>
+                  <span x-show="knockDirty" class="text-xs text-amber-600">有未保存改动</span>
+                  <span x-show="knockMessage" class="text-xs text-green-700" x-text="knockMessage"></span>
                 </div>
               </div>
-              <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label class="block text-sm font-medium mb-1">敲门协议</label>
-                  <select x-model="config.knock_protocol" @change="markKnockDirty()"
-                    class="w-full border rounded px-3 py-2 text-sm bg-white focus:outline-none focus:border-black">
-                    <option value="udp">UDP（默认）</option>
-                    <option value="tcp">TCP（仅匹配 SYN 包，不回响应）</option>
-                  </select>
+
+              <!-- 步骤 2：密钥与二维码 -->
+              <div x-show="totpKnock.wizardStep === 2" class="space-y-4">
+                <div class="bg-gray-50 border rounded p-3 space-y-1 text-xs text-gray-600">
+                  <div>密钥状态：<span x-text="totpKnock.keys_set ? '已设置（明文不再显示）' : '未设置，请先生成密钥'"></span></div>
+                  <div>轮换线程：<span x-text="totpKnock.runtime && totpKnock.runtime.running ? '运行中' : '未运行'"></span></div>
+                  <div x-show="totpKnock.runtime && totpKnock.runtime.last_error" class="text-red-600 break-all"
+                    x-text="totpKnock.runtime && totpKnock.runtime.last_error"></div>
                 </div>
-                <div>
-                  <label class="block text-sm font-medium mb-1">服务器地址（域名或公网 IP）</label>
-                  <input type="text" x-model.trim="totpKnock.server" @input="markKnockDirty()"
-                    :placeholder="totpKnock.suggested_server || 'knock.example.com 或 203.0.113.10'"
-                    autocomplete="off" spellcheck="false"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-                  <p class="text-xs text-gray-500 mt-1">用于导出客户端脚本的默认 --host；留空时需在客户端用 --host 指定</p>
+
+                <div class="bg-gray-50 border rounded p-3 space-y-1 text-xs text-gray-600">
+                  <div x-show="knockMode === 'ghost_4port' && totpKnock.preview">
+                    当前 4 个动态端口：<span class="font-mono text-gray-800" x-text="totpKnock.preview && totpKnock.preview.current_ports ? totpKnock.preview.current_ports.join(', ') : ''"></span>
+                    <span class="ml-2">剩余 <span x-text="totpKnock.countdown"></span> 秒</span>
+                  </div>
+                  <div x-show="knockMode === 'draytek_totp'" class="space-y-1">
+                    <div>实时 Validate 验证码（6 位）：
+                      <span class="font-mono text-base font-semibold text-gray-900 tracking-widest"
+                        x-text="totpKnock.preview && totpKnock.preview.totp_code_6 ? totpKnock.preview.totp_code_6 : '------'"></span>
+                    </div>
+                    <div>当前 4 步敲门序列（TCP 纯 SYN）：
+                      <span class="font-mono text-gray-800"
+                        x-text="totpKnock.preview && totpKnock.preview.current_ports ? totpKnock.preview.current_ports.join(', ') : ''"></span>
+                      <span class="ml-2">剩余 <span x-text="totpKnock.countdown"></span> 秒</span>
+                    </div>
+                    <div class="text-gray-500">协议固定 TCP 纯 SYN（flags=0x02，无载荷），UDP 包不会推进敲门状态。</div>
+                  </div>
+                  <div x-show="!totpKnock.preview">当前端口预览：生成密钥后显示</div>
+                </div>
+
+                <div x-show="!totpKnock.keys_set">
+                  <button type="button" @click="generateTotpSecret()" :disabled="totpKnock.generating"
+                    class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+                    <span x-text="totpKnock.generating ? '生成中...' : '生成密钥并显示二维码'"></span>
+                  </button>
+                </div>
+
+                <div x-show="totpKnock.keys_set" class="space-y-3">
+                  <div x-show="totpKnock.generated.secret" class="bg-yellow-50 border border-yellow-200 rounded p-3 space-y-2">
+                    <p class="text-xs text-yellow-800 font-medium">新 TOTP 密钥已写入 0600 文件。下面只显示这一次，刷新页面后不再显示明文，请立即复制或下载客户端脚本。</p>
+                    <div>
+                      <label class="block text-xs font-medium text-gray-600 mb-1">Base32 密钥</label>
+                      <textarea readonly x-model="totpKnock.generated.secret" rows="2"
+                        autocomplete="off" spellcheck="false" autocapitalize="off"
+                        class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+                    </div>
+                    <div>
+                      <label class="block text-xs font-medium text-gray-600 mb-1">标准 otpauth:// URI（仅本次显示）</label>
+                      <textarea readonly x-model="totpKnock.generated.otpauth_uri" rows="2"
+                        autocomplete="off" spellcheck="false" autocapitalize="off"
+                        class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <button type="button" @click="generateTotpSecret()" :disabled="totpKnock.generating"
+                      class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
+                      <span x-text="totpKnock.generating ? '生成中...' : '重新生成密钥'"></span>
+                    </button>
+                    <button type="button" @click="downloadTotpClient()" :disabled="totpKnock.exporting"
+                      class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
+                      <span>下载 totp_knock_client.py</span>
+                    </button>
+                    <button type="button" @click="copyTotpClientScript()"
+                      class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">
+                      <span>复制脚本</span>
+                    </button>
+                    <button type="button" @click="clearGeneratedTotpSecret()"
+                      x-show="totpKnock.generated.secret || totpKnock.exported.client_script"
+                      class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">
+                      <span>清空敏感显示</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-3 flex-wrap">
+                  <button type="button" @click="finishTotpWizard()" :disabled="!totpKnock.keys_set"
+                    class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+                    <span>完成配置</span>
+                  </button>
+                  <span class="text-xs text-gray-500">完成后可在概览页随时查看二维码、导出客户端或重新生成密钥。</span>
                 </div>
               </div>
             </div>
 
-            <!-- draytek_totp 配置 -->
-            <div x-show="knockMode === 'draytek_totp'" class="space-y-4">
-              <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
-                <div>
-                  <label class="block text-sm font-medium mb-1">前置固定端口 1</label>
-                  <input type="number" x-model.number="totpKnock.prefix_port1" min="1024" max="65535"
-                    @input="markKnockDirty()"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-                </div>
-                <div>
-                  <label class="block text-sm font-medium mb-1">前置固定端口 2</label>
-                  <input type="number" x-model.number="totpKnock.prefix_port2" min="1024" max="65535"
-                    @input="markKnockDirty()"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-                </div>
-                <div>
-                  <label class="block text-sm font-medium mb-1">容忍窗口</label>
-                  <select x-model.number="totpKnock.window" @change="markKnockDirty()"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-                    <option value="0">0（仅当前窗口）</option>
-                    <option value="1">1（当前与前后各 1 步）</option>
-                    <option value="2">2（当前与前后各 2 步）</option>
-                  </select>
-                  <p class="text-xs text-gray-500 mt-1">步长固定 30 秒（RFC 6238）</p>
-                </div>
-                <div>
-                  <label class="block text-sm font-medium mb-1">服务器地址（域名或公网 IP）</label>
-                  <input type="text" x-model.trim="totpKnock.server" @input="markKnockDirty()"
-                    :placeholder="totpKnock.suggested_server || 'knock.example.com 或 203.0.113.10'"
-                    autocomplete="off" spellcheck="false"
-                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-                </div>
+            <!-- 已配置只读概览态 -->
+            <div x-show="totpKnock.uiMode === 'summary'" class="bg-white border rounded p-4 space-y-4">
+              <div class="flex items-center justify-between gap-3">
+                <h3 class="text-sm font-semibold"
+                  x-text="knockMode === 'draytek_totp' ? 'iOS PortKnock（DrayTek TOTP）已配置' : 'TOTP 动态端口敲门已配置'"></h3>
+                <button type="button" @click="editTotpConfig()"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">修改配置</button>
               </div>
-              <div class="bg-blue-50 border border-blue-200 rounded p-3 text-xs text-blue-800 space-y-1">
-                <p>iOS PortKnock（DrayTek TOTP）固定使用 TCP 纯 SYN（flags=0x02，无载荷）按顺序发送 4 个端口，步长固定 30 秒、6 位十进制码。</p>
-                <p>前置固定端口必须避开 1000-2999 动态端口段（以及 5443 / 面板 / 认证 / SPA 端口）。默认 5555、5556。</p>
-              </div>
-            </div>
 
-            <div class="bg-white border rounded p-3 space-y-1 text-xs text-gray-600">
-              <div>密钥状态：<span x-text="totpKnock.keys_set ? '已设置（明文不再显示）' : '未设置，请点「生成新密钥」'"></span></div>
-              <div x-show="knockMode === 'ghost_4port' && totpKnock.preview">
-                当前 4 个动态端口：<span class="font-mono text-gray-800" x-text="totpKnock.preview && totpKnock.preview.current_ports ? totpKnock.preview.current_ports.join(', ') : ''"></span>
-                <span class="ml-2">剩余 <span x-text="totpKnock.countdown"></span> 秒</span>
-              </div>
-              <div x-show="knockMode === 'draytek_totp'" class="space-y-1">
-                <div>实时 Validate 验证码（6 位）：
-                  <span class="font-mono text-base font-semibold text-gray-900 tracking-widest"
-                    x-text="totpKnock.preview && totpKnock.preview.totp_code_6 ? totpKnock.preview.totp_code_6 : '------'"></span>
+              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-sm">
+                <div x-show="knockMode === 'draytek_totp'">
+                  <div class="text-xs text-gray-500">前置固定端口</div>
+                  <div class="font-medium font-mono" x-text="totpKnock.prefix_port1 + ', ' + totpKnock.prefix_port2"></div>
                 </div>
-                <div>当前 4 步敲门序列（TCP 纯 SYN）：
-                  <span class="font-mono text-gray-800"
-                    x-text="totpKnock.preview && totpKnock.preview.current_ports ? totpKnock.preview.current_ports.join(', ') : ''"></span>
+                <div x-show="knockMode === 'draytek_totp'">
+                  <div class="text-xs text-gray-500">动态段与协议</div>
+                  <div class="font-medium">1000-2999 · TCP 纯 SYN · 30 秒步长</div>
+                </div>
+                <div x-show="knockMode === 'ghost_4port'">
+                  <div class="text-xs text-gray-500">轮换周期</div>
+                  <div class="font-medium" x-text="totpKnock.period + ' 秒'"></div>
+                </div>
+                <div>
+                  <div class="text-xs text-gray-500">容忍窗口</div>
+                  <div class="font-medium" x-text="totpKnock.window"></div>
+                </div>
+                <div x-show="knockMode === 'ghost_4port'">
+                  <div class="text-xs text-gray-500">动态端口范围</div>
+                  <div class="font-medium font-mono" x-text="totpKnock.port_min + ' - ' + totpKnock.port_max"></div>
+                </div>
+                <div x-show="knockMode === 'ghost_4port'">
+                  <div class="text-xs text-gray-500">敲门协议</div>
+                  <div class="font-medium" x-text="((config && config.knock_protocol) || 'udp').toUpperCase()"></div>
+                </div>
+                <div>
+                  <div class="text-xs text-gray-500">服务器地址</div>
+                  <div class="font-medium break-all" x-text="totpKnock.server || '未设置'"></div>
+                </div>
+                <div>
+                  <div class="text-xs text-gray-500">密钥状态</div>
+                  <div class="font-medium" x-text="totpKnock.keys_set ? '已设置（明文不再显示）' : '未设置'"></div>
+                </div>
+                <div>
+                  <div class="text-xs text-gray-500">轮换线程状态</div>
+                  <div class="font-medium" x-text="totpKnock.runtime && totpKnock.runtime.running ? '运行中' : '未运行'"></div>
+                </div>
+              </div>
+              <div x-show="totpKnock.runtime && totpKnock.runtime.last_error" class="text-xs text-red-600 break-all"
+                x-text="totpKnock.runtime && totpKnock.runtime.last_error"></div>
+
+              <div class="bg-gray-50 border rounded p-3 space-y-1 text-xs text-gray-600">
+                <div x-show="knockMode === 'ghost_4port' && totpKnock.preview">
+                  当前 4 个动态端口：<span class="font-mono text-gray-800" x-text="totpKnock.preview && totpKnock.preview.current_ports ? totpKnock.preview.current_ports.join(', ') : ''"></span>
                   <span class="ml-2">剩余 <span x-text="totpKnock.countdown"></span> 秒</span>
                 </div>
-                <div class="text-gray-500">协议固定 TCP 纯 SYN（flags=0x02，无载荷），UDP 包不会推进敲门状态。</div>
+                <div x-show="knockMode === 'draytek_totp'" class="space-y-1">
+                  <div>实时 Validate 验证码（6 位）：
+                    <span class="font-mono text-base font-semibold text-gray-900 tracking-widest"
+                      x-text="totpKnock.preview && totpKnock.preview.totp_code_6 ? totpKnock.preview.totp_code_6 : '------'"></span>
+                  </div>
+                  <div>当前 4 步敲门序列（TCP 纯 SYN）：
+                    <span class="font-mono text-gray-800"
+                      x-text="totpKnock.preview && totpKnock.preview.current_ports ? totpKnock.preview.current_ports.join(', ') : ''"></span>
+                    <span class="ml-2">剩余 <span x-text="totpKnock.countdown"></span> 秒</span>
+                  </div>
+                  <div class="text-gray-500">协议固定 TCP 纯 SYN（flags=0x02，无载荷），UDP 包不会推进敲门状态。</div>
+                </div>
+                <div x-show="!totpKnock.preview">当前端口预览：生成密钥后显示</div>
               </div>
-              <div x-show="!totpKnock.preview">当前端口预览：生成密钥后显示</div>
-              <div>轮换线程：<span x-text="totpKnock.runtime && totpKnock.runtime.running ? '运行中' : '未运行'"></span></div>
-              <div x-show="totpKnock.runtime && totpKnock.runtime.last_error" class="text-red-600 break-all"
-                x-text="totpKnock.runtime && totpKnock.runtime.last_error"></div>
-            </div>
 
-            <div x-show="knockMode === 'draytek_totp'" class="bg-white border rounded p-3 space-y-2">
-              <p class="text-xs text-gray-700 font-medium">标准 otpauth:// 离线扫码二维码（直接用 iPhone PortKnock 扫码导入）</p>
-              <div x-show="totpKnock.exported.otpauth_qr_data_uri">
-                <p class="text-xs text-gray-600 mb-1">已导出二维码</p>
-                <img :src="totpKnock.exported.otpauth_qr_data_uri" alt="DrayTek TOTP otpauth 离线二维码"
-                  width="180" height="180" class="border rounded bg-white p-1">
-              </div>
-              <div x-show="totpKnock.generated.otpauth_qr_data_uri">
-                <p class="text-xs text-gray-600 mb-1">新密钥二维码（仅本次显示）</p>
-                <img :src="totpKnock.generated.otpauth_qr_data_uri" alt="DrayTek TOTP otpauth 离线二维码"
-                  width="180" height="180" class="border rounded bg-white p-1">
-              </div>
-              <div x-show="totpKnock.exported.otpauth_uri" class="text-xs text-gray-500 break-all"
-                x-text="totpKnock.exported.otpauth_uri"></div>
-            </div>
-
-            <div x-show="totpKnock.generated.secret" class="bg-yellow-50 border border-yellow-200 rounded p-3 space-y-2">
-              <p class="text-xs text-yellow-800 font-medium">新 TOTP 密钥已写入 0600 文件。下面只显示这一次，刷新页面后不再显示明文，请立即复制或下载客户端脚本。</p>
-              <div>
-                <label class="block text-xs font-medium text-gray-600 mb-1">Base32 密钥</label>
-                <textarea readonly x-model="totpKnock.generated.secret" rows="2"
-                  autocomplete="off" spellcheck="false" autocapitalize="off"
-                  class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
-              </div>
-              <div>
-                <label class="block text-xs font-medium text-gray-600 mb-1">标准 otpauth:// URI（仅本次显示）</label>
-                <textarea readonly x-model="totpKnock.generated.otpauth_uri" rows="2"
-                  autocomplete="off" spellcheck="false" autocapitalize="off"
-                  class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
-              </div>
-              <div>
-                <label class="block text-xs font-medium text-gray-600 mb-1">客户端 Python 脚本</label>
-                <textarea readonly x-model="totpKnock.generated.client_script" rows="8"
-                  autocomplete="off" spellcheck="false" autocapitalize="off"
-                  class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
-              </div>
-              <div x-show="totpKnock.generated.qr_data_uri">
-                <p class="text-xs text-gray-600 mb-1">离线二维码（totpknock:// URI）</p>
-                <img :src="totpKnock.generated.qr_data_uri" alt="TOTP 动态敲门离线二维码"
-                  width="180" height="180" class="border rounded bg-white p-1">
-              </div>
-            </div>
-
-            <div x-show="totpKnock.exported.client_script" class="bg-white border rounded p-3 space-y-2">
-              <p class="text-xs text-gray-700 font-medium">动态敲门客户端脚本（纯 Python 3 零依赖，支持 --host 与 --protocol udp|tcp）</p>
               <div class="flex items-center gap-2 flex-wrap">
-                <button type="button" @click="toggleTotpQr()"
+                <button type="button" @click="editTotpConfig()"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">修改配置</button>
+                <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
+                  <span x-text="totpKnock.exporting ? '导出中...' : '查看二维码 / 导出客户端'"></span>
+                </button>
+                <button type="button" @click="generateTotpSecret()" :disabled="totpKnock.generating"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
+                  <span x-text="totpKnock.generating ? '生成中...' : '重新生成密钥'"></span>
+                </button>
+                <button type="button" @click="downloadTotpClient()" :disabled="totpKnock.exporting"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
+                  <span>下载 totp_knock_client.py</span>
+                </button>
+                <button type="button" @click="copyTotpClientScript()"
                   class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">
-                  <span x-text="totpKnock.exported.qr_visible ? '隐藏离线二维码' : '显示离线二维码'"></span>
+                  <span>复制脚本</span>
+                </button>
+                <button type="button" @click="clearGeneratedTotpSecret()"
+                  x-show="totpKnock.generated.secret || totpKnock.exported.client_script"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">
+                  <span>清空页面密钥与二维码显示</span>
                 </button>
               </div>
-              <div x-show="totpKnock.exported.qr_visible" class="pt-1">
-                <img :src="totpKnock.exported.qr_data_uri" alt="TOTP 动态敲门离线二维码"
+
+              <div x-show="activeTotpOtpauthUri() && knockMode === 'draytek_totp'" class="text-xs text-gray-500 break-all"
+                x-text="activeTotpOtpauthUri()"></div>
+
+              <details x-show="activeTotpClientScript()" class="bg-gray-50 border rounded p-3">
+                <summary class="cursor-pointer text-xs text-gray-600 hover:text-black">客户端 Python 脚本（点击展开）</summary>
+                <div class="pt-2 space-y-2">
+                  <textarea readonly :value="activeTotpClientScript()" rows="8"
+                    autocomplete="off" spellcheck="false" autocapitalize="off"
+                    class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
+                  <button type="button" @click="copyTotpClientScript()"
+                    class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">复制脚本</button>
+                </div>
+              </details>
+            </div>
+
+            <!-- 二维码严格去重：整个动态面板只保留唯一 1 个离线二维码节点 -->
+            <div x-show="totpKnock.uiMode === 'summary' || (totpKnock.uiMode === 'wizard' && totpKnock.wizardStep === 2 && totpKnock.keys_set)"
+              class="bg-white border rounded p-3 space-y-2">
+              <div class="flex items-center gap-2 flex-wrap">
+                <p class="text-xs text-gray-700 font-medium"
+                  x-text="knockMode === 'draytek_totp' ? '标准 otpauth:// 离线扫码二维码（直接用 iPhone PortKnock 扫码导入）' : '离线二维码（totpknock:// URI）'"></p>
+                <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"
+                  x-show="!activeTotpQrUri() || !totpKnock.exported.qr_visible"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100 disabled:opacity-50">
+                  <span x-text="totpKnock.exporting ? '导出中...' : '显示二维码 / 导出客户端'"></span>
+                </button>
+                <button type="button" @click="toggleTotpQr()" x-show="activeTotpQrUri()"
+                  class="px-3 py-1 border rounded text-xs bg-white hover:bg-gray-100">
+                  <span x-text="totpKnock.exported.qr_visible ? '隐藏二维码' : '显示二维码'"></span>
+                </button>
+              </div>
+              <div x-show="activeTotpQrUri() && totpKnock.exported.qr_visible">
+                <img :src="activeTotpQrUri()" alt="TOTP 动态敲门离线二维码"
                   width="180" height="180" class="border rounded bg-white p-1">
               </div>
-              <textarea readonly x-model="totpKnock.exported.client_script" rows="8"
-                autocomplete="off" spellcheck="false" autocapitalize="off"
-                class="w-full border rounded px-2 py-1 text-xs font-mono break-all bg-white"></textarea>
-              <div class="text-xs text-gray-500 break-all" x-text="totpKnock.exported.client_uri"></div>
             </div>
 
             <div x-show="totpKnock.error" class="text-xs text-red-600" x-text="totpKnock.error"></div>
             <div x-show="totpKnock.message" class="text-xs text-green-700" x-text="totpKnock.message"></div>
-
-            <div class="flex items-center gap-3 flex-wrap pt-1">
-              <button type="button" @click="saveTotpKnockConfig()" :disabled="totpKnock.saving"
-                class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
-                <span x-text="totpKnock.saving ? '保存中...' : '保存 TOTP 配置'"></span>
-              </button>
-              <span x-show="knockDirty" class="text-xs text-amber-600">有未保存改动</span>
-              <span x-show="knockMessage" class="text-xs text-green-700" x-text="knockMessage"></span>
-              <button type="button" @click="generateTotpSecret()" :disabled="totpKnock.generating"
-                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
-                <span x-text="totpKnock.generating ? '生成中...' : '生成新密钥'"></span>
-              </button>
-              <button type="button" @click="exportTotpClient()" :disabled="totpKnock.exporting"
-                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
-                <span x-text="totpKnock.exporting ? '导出中...' : '导出客户端脚本 / 二维码'"></span>
-              </button>
-              <button type="button" @click="downloadTotpClient()" :disabled="totpKnock.exporting"
-                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 disabled:opacity-50 transition-colors">
-                <span>下载 totp_knock_client.py</span>
-              </button>
-              <button type="button" @click="copyTotpClientScript()"
-                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 transition-colors">
-                <span>复制脚本</span>
-              </button>
-              <button type="button" @click="clearGeneratedTotpSecret()"
-                x-show="totpKnock.generated.secret || totpKnock.exported.client_script"
-                class="px-4 py-2 border rounded text-sm hover:bg-gray-100 transition-colors">
-                <span>清空敏感显示</span>
-              </button>
-            </div>
           </div>
         </div>
 
@@ -3031,51 +3166,82 @@
         <div x-show="wg.message" class="rounded border border-green-300 bg-green-50 px-4 py-3 mb-4 text-sm text-green-800"
              x-text="wg.message"></div>
 
-        <!-- 服务端配置卡片（极简 2 项主填 + 2 个安全联动开关） -->
-        <div class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-5">
-          <div class="flex items-center justify-between">
-            <div>
-              <h2 class="font-semibold">WireGuard 服务端</h2>
-              <p class="text-xs text-gray-500">开启后按下方端口监听 UDP，客户端用二维码或配置文件导入即可连接。</p>
-            </div>
-            <button type="button" @click="wg.enabled = !wg.enabled"
-              :class="wg.enabled ? 'bg-black' : 'bg-gray-300'"
-              class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
-              <span :class="wg.enabled ? 'translate-x-5' : 'translate-x-0.5'"
-                class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+        <!-- 服务端：未配置引导态 -->
+        <div x-show="wg.uiMode === 'unconfigured'" class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-4">
+          <div>
+            <h2 class="font-semibold">WireGuard 服务端未配置</h2>
+            <p class="text-xs text-gray-500">两步完成 WireGuard 配置：</p>
+          </div>
+          <ol class="text-sm text-gray-700 space-y-1 list-decimal pl-5">
+            <li>步骤 1：填写服务端参数并启用</li>
+            <li>步骤 2：添加客户端设备并扫码导入</li>
+          </ol>
+          <div>
+            <button type="button" @click="startWgWizard()"
+              class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 transition-colors">
+              <span>开始配置 WireGuard</span>
             </button>
           </div>
+        </div>
 
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-sm font-medium mb-1">公网地址（域名或 IP）</label>
-              <div class="flex gap-2">
-                <input type="text" x-model="wg.endpoint" placeholder="vpn.example.com"
-                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black" />
-                <button type="button" x-show="wg.suggested_endpoint && !wg.endpoint"
-                  @click="applySuggestedWgEndpoint()"
-                  class="px-3 py-2 border rounded text-xs whitespace-nowrap hover:bg-gray-100">填入 DDNS 域名</button>
-              </div>
-              <p class="text-xs text-gray-500 mt-1">客户端连接时使用的地址；端口跟着下方的 UDP 端口。</p>
+        <!-- 服务端：分步向导态 -->
+        <div x-show="wg.uiMode === 'wizard'" class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-5">
+          <div class="flex items-center justify-between gap-3">
+            <div class="flex items-center gap-2 text-xs flex-wrap">
+              <span :class="wg.wizardStep === 1 ? 'text-black font-medium' : 'text-gray-400'">步骤 1：服务端参数</span>
+              <span class="text-gray-300">→</span>
+              <span :class="wg.wizardStep === 2 ? 'text-black font-medium' : 'text-gray-400'">步骤 2：添加客户端设备</span>
             </div>
-            <div>
-              <label class="block text-sm font-medium mb-1">UDP 端口</label>
-              <input type="number" x-model.number="wg.port" min="1" max="65535"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black" />
-              <p class="text-xs text-gray-500 mt-1">默认 51820，不能与面板、敲门、SPA 等端口冲突。</p>
-            </div>
+            <button type="button" @click="cancelWgWizard()"
+              class="px-3 py-1 border rounded text-xs hover:bg-white">取消</button>
           </div>
 
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label class="block text-sm font-medium mb-1">入站放行方式</label>
-              <select x-model="wg.access_mode"
-                class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
-                <option value="direct">direct（直接放行 UDP 端口，WireGuard 天生隐身）</option>
-                <option value="knock_required">knock_required（双重隐身：必须先 SPA 或敲门后放行）</option>
-              </select>
+          <!-- 步骤 1：服务端参数 -->
+          <div x-show="wg.wizardStep === 1" class="space-y-5">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-sm font-medium mb-1">公网地址（域名或 IP）</label>
+                <div class="flex gap-2">
+                  <input type="text" x-model="wg.endpoint" placeholder="vpn.example.com"
+                    class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black" />
+                  <button type="button" x-show="wg.suggested_endpoint && !wg.endpoint"
+                    @click="applySuggestedWgEndpoint()"
+                    class="px-3 py-2 border rounded text-xs whitespace-nowrap hover:bg-gray-100">填入 DDNS 域名</button>
+                </div>
+                <p class="text-xs text-gray-500 mt-1">客户端连接时使用的地址；端口跟着下方的 UDP 端口。</p>
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">UDP 端口</label>
+                <input type="number" x-model.number="wg.port" min="1" max="65535"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black" />
+                <p class="text-xs text-gray-500 mt-1">默认 51820，不能与面板、敲门、SPA 等端口冲突。</p>
+              </div>
             </div>
-            <div class="flex items-center justify-between gap-3 pt-6">
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label class="block text-sm font-medium mb-1">入站放行方式</label>
+                <select x-model="wg.access_mode"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                  <option value="direct">direct（直接放行 UDP 端口，WireGuard 天生隐身）</option>
+                  <option value="knock_required">knock_required（双重隐身：必须先 SPA 或敲门后放行）</option>
+                </select>
+              </div>
+              <div class="flex items-center justify-between gap-3 pt-6">
+                <div>
+                  <div class="text-sm font-medium">启用 WireGuard 服务端</div>
+                  <p class="text-xs text-gray-500">关闭并保存会停止接口</p>
+                </div>
+                <button type="button" @click="wg.enabled = !wg.enabled"
+                  :class="wg.enabled ? 'bg-black' : 'bg-gray-300'"
+                  class="relative w-11 h-6 rounded-full transition-colors flex-shrink-0">
+                  <span :class="wg.enabled ? 'translate-x-5' : 'translate-x-0.5'"
+                    class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
+                </button>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between gap-3">
               <div>
                 <div class="text-sm font-medium">允许 WireGuard 网段直连 5443 管理面板</div>
                 <p class="text-xs text-gray-500">关闭后需敲门或白名单才能访问面板</p>
@@ -3087,45 +3253,167 @@
                   class="absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform"></span>
               </button>
             </div>
+
+            <details class="bg-white border rounded p-3">
+              <summary class="cursor-pointer text-sm text-gray-600 hover:text-black">高级选项</summary>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+                <div>
+                  <label class="block text-xs font-medium text-gray-600 mb-1">虚拟网段（服务端地址）</label>
+                  <input type="text" x-model="wg.address" placeholder="10.66.0.1/24"
+                    class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-gray-600 mb-1">接口名</label>
+                  <input type="text" x-model="wg.interface" placeholder="wg0"
+                    class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-gray-600 mb-1">MTU</label>
+                  <input type="number" x-model.number="wg.mtu" min="1280" max="1500"
+                    class="w-full border rounded px-2 py-1.5 text-sm" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-gray-600 mb-1">可选 DNS</label>
+                  <input type="text" x-model="wg.dns" placeholder="例如 192.168.1.1 或 1.1.1.1"
+                    class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+                </div>
+              </div>
+            </details>
+
+            <div class="flex items-center gap-3 flex-wrap">
+              <button type="button" x-show="!(wg.peers && wg.peers.length)"
+                @click="saveWgWizardStep1(true)" :disabled="wg.saving"
+                class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+                <span x-text="wg.saving ? '保存中...' : '保存并进入下一步：添加设备'"></span>
+              </button>
+              <button type="button" x-show="wg.peers && wg.peers.length"
+                @click="saveWgWizardStep1(false)" :disabled="wg.saving"
+                class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
+                <span x-text="wg.saving ? '保存中...' : '保存修改并返回概览'"></span>
+              </button>
+              <button type="button" x-show="wg.peers && wg.peers.length"
+                @click="saveWgWizardStep1(true)" :disabled="wg.saving"
+                class="px-4 py-2 border rounded text-sm hover:bg-white disabled:opacity-50 transition-colors">
+                <span x-text="wg.saving ? '保存中...' : '保存并继续添加设备'"></span>
+              </button>
+              <span class="text-xs text-gray-500">修改端口或放行模式后，请到防火墙规则页点击应用规则使其生效。</span>
+            </div>
           </div>
 
-          <details class="bg-white border rounded p-3">
-            <summary class="cursor-pointer text-sm text-gray-600 hover:text-black">高级选项</summary>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+          <!-- 步骤 2：添加客户端设备 -->
+          <div x-show="wg.wizardStep === 2" class="space-y-4">
+            <div class="bg-white border rounded p-3 grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
               <div>
-                <label class="block text-xs font-medium text-gray-600 mb-1">虚拟网段（服务端地址）</label>
-                <input type="text" x-model="wg.address" placeholder="10.66.0.1/24"
-                  class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+                <div class="text-gray-500">公网地址</div>
+                <div class="font-medium break-all" x-text="wg.endpoint || '未设置'"></div>
               </div>
               <div>
-                <label class="block text-xs font-medium text-gray-600 mb-1">接口名</label>
-                <input type="text" x-model="wg.interface" placeholder="wg0"
-                  class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+                <div class="text-gray-500">UDP 端口</div>
+                <div class="font-medium font-mono" x-text="wg.port"></div>
               </div>
               <div>
-                <label class="block text-xs font-medium text-gray-600 mb-1">MTU</label>
-                <input type="number" x-model.number="wg.mtu" min="1280" max="1500"
-                  class="w-full border rounded px-2 py-1.5 text-sm" />
+                <div class="text-gray-500">入站放行方式</div>
+                <div class="font-medium" x-text="wg.access_mode === 'knock_required' ? 'knock_required（需先敲门/SPA）' : 'direct（直接放行）'"></div>
               </div>
               <div>
-                <label class="block text-xs font-medium text-gray-600 mb-1">可选 DNS</label>
-                <input type="text" x-model="wg.dns" placeholder="例如 192.168.1.1 或 1.1.1.1"
-                  class="w-full border rounded px-2 py-1.5 text-sm nf-mono" />
+                <div class="text-gray-500">接口</div>
+                <div class="font-medium font-mono" x-text="wg.interface"></div>
               </div>
             </div>
-          </details>
 
-          <div class="flex items-center gap-3 flex-wrap">
-            <button type="button" @click="saveWgConfig()" :disabled="wg.saving"
-              class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors">
-              <span x-text="wg.saving ? '保存中...' : '保存 WireGuard 配置'"></span>
-            </button>
-            <span class="text-xs text-gray-500">修改端口或放行模式后，请到防火墙规则页点击应用规则使其生效。</span>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+              <div>
+                <label class="block text-sm font-medium mb-1">设备备注名</label>
+                <input type="text" x-model="wg.newPeer.name" placeholder="例如 我的手机"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black" />
+              </div>
+              <div>
+                <label class="block text-sm font-medium mb-1">访问模式</label>
+                <select x-model="wg.newPeer.allowed_mode"
+                  class="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:border-black">
+                  <option value="lan">lan（仅访问内网·分流推荐）</option>
+                  <option value="all">all（全局流量回家）</option>
+                </select>
+              </div>
+              <div>
+                <button type="button" @click="addWgPeer()" :disabled="wg.adding"
+                  class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 disabled:opacity-50 transition-colors whitespace-nowrap">
+                  <span x-text="wg.adding ? '添加中...' : '添加设备'"></span>
+                </button>
+              </div>
+            </div>
+
+            <div x-show="wg.peers && wg.peers.length" class="bg-white border rounded p-3 text-xs space-y-1">
+              <p class="text-gray-600">已添加设备：</p>
+              <template x-for="peer in wg.peers" :key="peer.id">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium" x-text="peer.name"></span>
+                  <span class="font-mono text-gray-500" x-text="peer.address"></span>
+                </div>
+              </template>
+            </div>
+
+            <div class="flex items-center gap-3 flex-wrap">
+              <button type="button" @click="finishWgWizard()"
+                class="px-4 py-2 bg-black text-white rounded text-sm hover:bg-gray-800 transition-colors">
+                <span>完成配置</span>
+              </button>
+              <button type="button" @click="wg.wizardStep = 1"
+                class="px-4 py-2 border rounded text-sm hover:bg-white transition-colors">
+                <span>上一步：修改服务端</span>
+              </button>
+              <span class="text-xs text-gray-500">添加设备后会自动弹出二维码，可扫码导入客户端。</span>
+            </div>
           </div>
         </div>
 
-        <!-- 客户端设备管理卡片 -->
-        <div class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-4">
+        <!-- 服务端：已配置只读概览态 -->
+        <div x-show="wg.uiMode === 'summary'" class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-4">
+          <div class="flex items-center justify-between gap-3">
+            <div class="flex items-center gap-2 flex-wrap">
+              <h2 class="font-semibold">WireGuard 服务端</h2>
+              <span class="text-xs px-2 py-0.5 rounded"
+                :class="wg.status.running ? 'bg-green-100 text-green-700' : (wg.enabled ? 'bg-blue-100 text-blue-700' : 'bg-gray-200 text-gray-600')"
+                x-text="wg.status.running ? '运行中' : (wg.enabled ? '已启用' : '已停用')"></span>
+            </div>
+            <button type="button" @click="editWgConfig()"
+              class="px-3 py-1 border rounded text-xs hover:bg-white">修改配置</button>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-sm">
+            <div>
+              <div class="text-xs text-gray-500">服务状态</div>
+              <div class="font-medium" x-text="wg.status.running ? '运行中' : (wg.enabled ? '已启用（未运行）' : '已停用')"></div>
+            </div>
+            <div>
+              <div class="text-xs text-gray-500">公网地址</div>
+              <div class="font-medium break-all" x-text="wg.endpoint || '未设置'"></div>
+            </div>
+            <div>
+              <div class="text-xs text-gray-500">UDP 端口</div>
+              <div class="font-medium font-mono" x-text="wg.port"></div>
+            </div>
+            <div>
+              <div class="text-xs text-gray-500">入站放行方式</div>
+              <div class="font-medium" x-text="wg.access_mode === 'knock_required' ? 'knock_required（需先敲门/SPA）' : 'direct（直接放行）'"></div>
+            </div>
+            <div>
+              <div class="text-xs text-gray-500">允许直连 5443 管理面板</div>
+              <div class="font-medium" x-text="wg.allow_panel ? '允许' : '不允许'"></div>
+            </div>
+            <div>
+              <div class="text-xs text-gray-500">接口与虚拟网段</div>
+              <div class="font-medium font-mono break-all" x-text="wg.interface + ' · ' + wg.address + ' · MTU ' + wg.mtu"></div>
+            </div>
+            <div x-show="wg.dns && String(wg.dns).trim()">
+              <div class="text-xs text-gray-500">DNS</div>
+              <div class="font-medium font-mono break-all" x-text="wg.dns"></div>
+            </div>
+          </div>
+          <p class="text-xs text-gray-500">修改端口或放行模式后，请到防火墙规则页点击应用规则使其生效。</p>
+        </div>
+
+        <!-- 客户端设备管理卡片（保持原样，仅已配置概览态展示） -->
+        <div x-show="wg.uiMode === 'summary'" class="bg-gray-50 border rounded-lg p-5 mb-6 space-y-4">
           <div>
             <h2 class="font-semibold">客户端设备</h2>
             <p class="text-xs text-gray-500">添加设备后立即生成密钥、虚拟 IP 与二维码；私钥不会在列表里回显。</p>

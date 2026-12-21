@@ -92,7 +92,8 @@ const ONLY_PAGE = (process.argv.find(a => a.startsWith('--page=')) || '').split(
 //   ⇒ 归破坏性档，默认档必须跳过，要显式 --destructive。
 //   中文标签「发送测试 Webhook」不含任何破坏性关键词 ⇒ 只能靠英文动作名兜。
 // 2026-12-15 新增（WireGuard VPN）：
-//   saveWgConfig()   标签「保存 WireGuard 配置」 -> 写配置并尝试热更新 wg0 接口
+//   saveWgWizardStep1() 标签「保存并进入下一步：添加设备」/「保存修改并返回概览」
+//                      -> 写配置并尝试热更新 wg0 接口
 //   addWgPeer()      标签「添加设备」           -> 生成密钥/PSK 并写入配置与密钥文件
 //   toggleWgPeer()   标签「禁用」/「启用」      -> 改设备 enabled 并热更新 wg0
 //   deleteWgPeer()   标签「删除」               -> 删除设备并清掉其密钥，热更新 wg0
@@ -101,7 +102,7 @@ const ONLY_PAGE = (process.argv.find(a => a.startsWith('--page=')) || '').split(
 // 2026-12-16 新增（WAN 接口 4 级判定 / manual 模式）：
 //   syncWanIf()   标签「同步为检测接口」 -> 把 config.wan_if 改成检测到的接口并走保存流程
 // 归网络级，默认档必须跳过，要显式 --allow-network。
-const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist|saveDnsUpstream|addCustomLocalDomain|deleteCustomLocalDomain|saveDhcpDns|saveKnockNotify|testKnockWebhook|testDdnsWebhook|saveSpaConfig|generateSpaKeys|clearGeneratedSpaKeys|保存 SPA 配置|生成新密钥|清空密钥显示|saveWgConfig|addWgPeer|toggleWgPeer|deleteWgPeer|保存 WireGuard 配置|添加设备)/i;
+const DESTRUCTIVE_PAT = /(删除|删|清空|删除规则|flush|应用防火墙|applyRules|removeDdns|deleteRp|deletePreset|恢复配置|restoreConfig|重置|restartDdns|重启服务|uploadRpCert|上传证书|pickRpReupload|重新上传|requestRpCert|申请证书|renewRpCert|续期证书|reloadNginx|重载 ?nginx|confirmSaveConfig|确认保存|applyPreset|应用预设|saveDhcpHost|deleteDhcpHost|加白名单|addVisitorToWhitelist|saveDnsUpstream|addCustomLocalDomain|deleteCustomLocalDomain|saveDhcpDns|saveKnockNotify|testKnockWebhook|testDdnsWebhook|saveSpaConfig|generateSpaKeys|clearGeneratedSpaKeys|保存 SPA 配置|生成新密钥|清空密钥显示|saveWgConfig|saveWgWizardStep1|saveTotpWizardStep1|addWgPeer|toggleWgPeer|deleteWgPeer|保存 WireGuard 配置|保存并进入下一步|保存修改并返回概览|保存参数并进入下一步|添加设备)/i;
 
 // 基础设施级操作：会改网络/系统自身状态。
 //
