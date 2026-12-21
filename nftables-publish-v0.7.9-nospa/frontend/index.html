@@ -5352,6 +5352,11 @@
               class="w-64 h-64 border rounded bg-white p-2 object-contain" />
             <p class="text-xs text-gray-500">用 Shadowrocket 扫描二维码即可导入（纯离线生成，不加载外部资源）。</p>
           </div>
+          <div x-show="wg.qrModal.shadowrocket_qr_data_uri"
+            class="bg-amber-50 border border-amber-200 rounded p-3 text-xs text-amber-900 space-y-1">
+            <div class="font-medium">内网访问提示：</div>
+            <p>Shadowrocket 默认配置会绕过私网段。若已握手在线但访问不到家里内网，请在小火箭打开「配置 → 当前配置文件 → 编辑配置 → 通用」，将「跳过代理」和「TUN 旁路路由」中的 192.168.0.0/16 与 10.0.0.0/8 删除后保存，再回到首页重开总开关。全局路由选「代理」，或在「规则」靠前位置加入下方分流规则（小火箭不转发 ICMP ping，请用浏览器或 SSH 验证）。</p>
+          </div>
           <div x-show="wg.qrModal.shadowrocket_uri">
             <label class="block text-xs font-medium text-gray-600 mb-1">wg:// 导入链接</label>
             <textarea readonly x-model="wg.qrModal.shadowrocket_uri" rows="4"

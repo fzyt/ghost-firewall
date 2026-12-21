@@ -164,6 +164,20 @@ async function bootWithAuthListener(env) {
       && modal.includes('copyShadowrocketRules()'));
     ok('WireGuard 二维码下方注明 Shadowrocket 可直接复用',
       modal.includes('Shadowrocket（小火箭）也可直接扫描此二维码复用导入；如需分流规则参考，可切换到上方「Shadowrocket（小火箭）」标签。'));
+    const emojiRe = /[\u{1F000}-\u{1FAFF}\u2600-\u27BF\uFE0F]/u;
+    const hintStart = modal.indexOf('bg-amber-50 border border-amber-200');
+    const hintEnd = hintStart >= 0
+      ? modal.indexOf('shadowrocket_uri', hintStart) : -1;
+    const hintBlock = hintStart >= 0 && hintEnd > hintStart
+      ? modal.slice(hintStart, hintEnd) : '';
+    ok('Shadowrocket 标签页注明跳过代理与 TUN 旁路路由私网段提示且无 emoji',
+      hintBlock.length > 0
+      && hintBlock.includes('内网访问提示：')
+      && hintBlock.includes('跳过代理')
+      && hintBlock.includes('TUN 旁路路由')
+      && hintBlock.includes('192.168.0.0/16')
+      && hintBlock.includes('10.0.0.0/8')
+      && !emojiRe.test(hintBlock));
     ok('WG 弹窗不使用 x-html',
       modal !== '' && !modal.includes('x-html'));
   }
