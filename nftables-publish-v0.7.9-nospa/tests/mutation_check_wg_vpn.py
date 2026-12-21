@@ -276,10 +276,23 @@ def api_wg_config_get():
      [("""            if not warning:
                 if env.get('ready'):
                     try:
-                        wg_vpn.apply_interface(clean, secrets)
+                        wg_vpn.apply_interface(wg_now, secrets)
                         applied = True""",
        """            if not warning:
                 if True:
+                    try:
+                        wg_vpn.apply_interface(wg_now, secrets)
+                        applied = True""")]),
+
+    ('W21 POST /api/wg/config 传给 apply_interface 的配置不含已有 peers（保存后清空内核设备）',
+     APP_PY,
+     [("""            if not warning:
+                if env.get('ready'):
+                    try:
+                        wg_vpn.apply_interface(wg_now, secrets)
+                        applied = True""",
+       """            if not warning:
+                if env.get('ready'):
                     try:
                         wg_vpn.apply_interface(clean, secrets)
                         applied = True""")]),

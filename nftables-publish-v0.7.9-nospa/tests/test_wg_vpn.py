@@ -1648,6 +1648,49 @@ with open(WG_SECRET, encoding="utf-8") as _f:
 check("再次保存配置复用已有服务端私钥",
       _sec_disk.get("server_private_key") == _server_priv_before)
 
+# 新增 iphone 后修改服务端端口：apply_interface 收到的配置必须保留该设备
+_r = client.post("/api/wg/peers",
+                 json={"name": "iphone", "allowed_mode": "lan"},
+                 headers=LOOP_HDR, environ_base=LOOP_ENV)
+_d = (_r.get_json() or {}).get("data") or {}
+_iphone = _d.get("peer") or {}
+_iphone_id = _iphone.get("id")
+_captured_apply = {}
+_orig_apply_iface2 = wg_vpn.apply_interface
+def _capture_apply_iface(wg_cfg, secrets, runner=None):
+    _captured_apply["cfg"] = wg_cfg
+    _captured_apply["secrets"] = secrets
+    return _orig_apply_iface2(wg_cfg, secrets, runner=runner)
+wg_vpn.apply_interface = _capture_apply_iface
+try:
+    _r = client.post("/api/wg/config",
+                     json={"enabled": True, "interface": "wg0", "port": 37980,
+                           "address": "10.66.0.1/24",
+                           "endpoint": "vpn2.example.com", "mtu": 1420,
+                           "dns": "", "access_mode": "direct",
+                           "allow_panel": True},
+                     headers=LOOP_HDR, environ_base=LOOP_ENV)
+finally:
+    wg_vpn.apply_interface = _orig_apply_iface2
+_d = (_r.get_json() or {}).get("data") or {}
+_cap = _captured_apply.get("cfg") or {}
+_cap_peers = {p.get("id"): p for p in (_cap.get("peers") or [])
+              if isinstance(p, dict)}
+_cap_ip = _cap_peers.get(_iphone_id) or {}
+_cap_conf = wg_vpn.build_server_wg_conf(
+    _cap, _captured_apply.get("secrets") or {})
+check("POST /api/wg/config 改端口后 apply_interface 收到的配置完整保留已有设备",
+      _r.status_code == 200 and _cap.get("port") == 37980
+      and _cap_ip.get("public_key") == _iphone.get("public_key")
+      and _cap_ip.get("address") == _iphone.get("address")
+      and _cap_ip.get("enabled") is True
+      and "[Peer]" in _cap_conf
+      and ("PublicKey = %s" % _iphone.get("public_key")) in _cap_conf,
+      "cfg_peers=%d port=%r" % (len(_cap_peers), _cap.get("port")))
+_r = client.delete("/api/wg/peers/%s" % _iphone_id,
+                   headers=LOOP_HDR, environ_base=LOOP_ENV)
+check("清理临时 iphone 设备成功", _r.status_code == 200)
+
 # PUT 更新设备
 _r = client.put("/api/wg/peers/%s" % _p1_id,
                 json={"enabled": "yes"},

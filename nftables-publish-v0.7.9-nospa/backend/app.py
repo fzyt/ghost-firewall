@@ -18059,6 +18059,7 @@ def api_wg_config_save():
     warning = ''
     try:
         cfg_now = load_config()
+        wg_now = wg_vpn.merge_wg_config(cfg_now)
         env = wg_vpn.detect_wg_env(cfg_now)
         secrets = wg_vpn.load_wg_secrets()
         if clean.get('enabled'):
@@ -18073,7 +18074,7 @@ def api_wg_config_save():
             if not warning:
                 if env.get('ready'):
                     try:
-                        wg_vpn.apply_interface(clean, secrets)
+                        wg_vpn.apply_interface(wg_now, secrets)
                         applied = True
                     except wg_vpn.WgError as e:
                         warning = '配置已保存，但应用 WireGuard 接口失败：%s' % e
@@ -18084,7 +18085,7 @@ def api_wg_config_save():
         else:
             if env.get('ready'):
                 try:
-                    wg_vpn.apply_interface(clean, secrets)
+                    wg_vpn.apply_interface(wg_now, secrets)
                     applied = True
                 except wg_vpn.WgError as e:
                     warning = '配置已保存，但停止 WireGuard 接口失败：%s' % e
