@@ -1814,6 +1814,90 @@ check("无 wg 工具时 POST /api/wg/config 仍保存成功并给出安装提示
 
 
 # ══════════════════════════════════════════════════════════════════════
+sec("8. _wg_lan_cidr：客户端 AllowedIPs / 小火箭分流优先真实 LAN 网段")
+
+with open(APP_CFG, encoding="utf-8") as _f:
+    _saved_lan_cfg = _f.read()
+_orig_auto_lan = panel._auto_detect_network
+_lan_base_cfg = {
+    "lan_subnet4": "192.168.4.0/24",
+    "router_ip4": "192.168.1.1",
+    "panel_allowed_nets": "127.0.0.1/32",
+    "access_mode": "lan",
+    "wg_vpn": dict(wg_vpn.DEFAULT_WG_CONFIG, enabled=False, port=51820,
+                   address="10.66.0.1/24", endpoint="vpn.example.com",
+                   mtu=1420, dns="", access_mode="direct",
+                   allow_panel=True, peers=[]),
+}
+_lan_peer_id = None
+try:
+    _set_cfg(_lan_base_cfg)
+    panel._auto_detect_network = lambda cfg=None: {
+        "LAN_SUBNET4": "192.168.100.0/24"}
+    _r = client.post("/api/wg/peers",
+                     json={"name": "lan-phone", "allowed_mode": "lan"},
+                     headers=LOOP_HDR, environ_base=LOOP_ENV)
+    _d = (_r.get_json() or {}).get("data") or {}
+    _lp = _d.get("peer") or {}
+    _lan_peer_id = _lp.get("id")
+    _conf = _d.get("client_conf", "")
+    _rules = _d.get("shadowrocket_rules", "")
+    check("场景1 POST /api/wg/peers 客户端配置与小火箭规则用真实探测 LAN 网段",
+          _r.status_code == 200
+          and "AllowedIPs = 10.66.0.0/24, 192.168.100.0/24" in _conf
+          and "192.168.4.0/24" not in _conf
+          and "IP-CIDR,192.168.100.0/24,lan-phone,no-resolve" in _rules
+          and "192.168.4.0/24" not in _rules,
+          "status=%s conf=%r rules=%r" % (
+              _r.status_code, _conf[-80:], _rules))
+    _r2 = client.get("/api/wg/peers/%s/config" % _lan_peer_id,
+                     headers=LOOP_HDR, environ_base=LOOP_ENV)
+    _d2 = (_r2.get_json() or {}).get("data") or {}
+    _conf2 = _d2.get("client_conf", "")
+    _rules2 = _d2.get("shadowrocket_rules", "")
+    check("场景1 GET /api/wg/peers/<id>/config 同样用真实探测 LAN 网段",
+          _r2.status_code == 200
+          and "AllowedIPs = 10.66.0.0/24, 192.168.100.0/24" in _conf2
+          and "192.168.4.0/24" not in _conf2
+          and "IP-CIDR,192.168.100.0/24,lan-phone,no-resolve" in _rules2
+          and "192.168.4.0/24" not in _rules2,
+          "status=%s" % _r2.status_code)
+
+    panel._auto_detect_network = lambda cfg=None: {}
+    _c2 = panel._wg_lan_cidr(
+        {"lan_subnet4": "192.168.4.0/24", "router_ip4": "192.168.100.1"})
+    check("场景2 无探测结果时默认网段从 router_ip4 推导真实 /24",
+          _c2 == "192.168.100.0/24", "got=%r" % _c2)
+    _c3 = panel._wg_lan_cidr(
+        {"lan_subnet4": "192.168.50.0/24", "router_ip4": "192.168.100.1"})
+    check("场景3 显式配置的 lan_subnet4 优先保留并规范化",
+          _c3 == "192.168.50.0/24", "got=%r" % _c3)
+    _c4a = panel._wg_lan_cidr({"lan_subnet4": "", "router_ip4": ""})
+    _c4b = panel._wg_lan_cidr(
+        {"lan_subnet4": "not-a-cidr", "router_ip4": "999.1.1.1"})
+    _c4c = panel._wg_lan_cidr({"lan_subnet4": "", "router_ip4": "8.8.8.8"})
+    _c4d = panel._wg_lan_cidr({"lan_subnet4": "", "router_ip4": "127.0.0.1"})
+    _c4e = panel._wg_lan_cidr(
+        {"lan_subnet4": "192.168.4.0/24", "router_ip4": "192.168.4.1"})
+    check("场景4 空/非法配置安全回落 192.168.1.0/24（同网段 router 不推导）",
+          _c4a == "192.168.1.0/24" and _c4b == "192.168.1.0/24"
+          and _c4c == "192.168.1.0/24" and _c4d == "192.168.1.0/24"
+          and _c4e == "192.168.4.0/24",
+          "a=%r b=%r c=%r d=%r e=%r" % (_c4a, _c4b, _c4c, _c4d, _c4e))
+finally:
+    if _lan_peer_id:
+        _rd = client.delete("/api/wg/peers/%s" % _lan_peer_id,
+                            headers=LOOP_HDR, environ_base=LOOP_ENV)
+        if _rd.status_code != 200:
+            print("    [WARN] 清理临时 lan-phone 设备失败: %s"
+                  % _rd.status_code)
+    panel._auto_detect_network = _orig_auto_lan
+    with open(APP_CFG, "w", encoding="utf-8") as _f:
+        _f.write(_saved_lan_cfg)
+    _reset_nets_cache()
+
+
+# ══════════════════════════════════════════════════════════════════════
 print("\n" + "=" * 60)
 print("合计: PASS %d / FAIL %d / SKIP %d" % (len(PASS), len(FAIL), len(SKIP)))
 print("=" * 60)

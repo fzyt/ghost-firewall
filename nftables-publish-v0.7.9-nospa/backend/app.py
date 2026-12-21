@@ -17937,6 +17937,47 @@ def api_totp_knock_export_client():
 # ── WireGuard VPN 接口（实现在 backend/wg_vpn.py）──────────────────────
 
 
+def _wg_lan_cidr(cfg):
+    """WireGuard 客户端 lan 分流用的局域网段。
+
+    优先用自动探测到的真实 LAN_SUBNET4（与 config_to_variables 真相源一致）；
+    探测不到时，若配置还是默认 192.168.4.0/24 而 router_ip4 在其它私网段，
+    从 router_ip4 推导 /24，避免把模板默认值当成真实局域网。
+    """
+    def _v4_net(val):
+        try:
+            net = ipaddress.ip_network(str(val or '').strip(), strict=False)
+        except (ValueError, TypeError):
+            return None
+        if net.version != 4 or net.prefixlen <= 1 \
+                or net.is_loopback or net.is_link_local:
+            return None
+        return net
+
+    cfg = cfg if isinstance(cfg, dict) else {}
+    detected = _auto_detect_network(cfg)
+    net = _v4_net((detected or {}).get('LAN_SUBNET4'))
+    if net is not None:
+        return str(net)
+
+    cfg_lan = str(cfg.get('lan_subnet4') or '').strip()
+    default_lan = str(DEFAULT_CONFIG.get('lan_subnet4') or '')
+    cfg_net = _v4_net(cfg_lan)
+    if cfg_lan and cfg_lan == default_lan:
+        try:
+            rip = ipaddress.ip_address(str(cfg.get('router_ip4') or '').strip())
+        except (ValueError, TypeError):
+            rip = None
+        if rip is not None and rip.version == 4 \
+                and not rip.is_loopback and not rip.is_link_local \
+                and not rip.is_unspecified and rip.is_private:
+            if cfg_net is None or rip not in cfg_net:
+                return str(ipaddress.ip_network('%s/24' % rip, strict=False))
+    if cfg_net is not None:
+        return str(cfg_net)
+    return '192.168.1.0/24'
+
+
 def _wg_suggested_endpoint(cfg, port=51820):
     """推荐公网 Endpoint：优先阿里云 DDNS 域名，其次通用 DDNS 域名。"""
     try:
@@ -18234,7 +18275,7 @@ def api_wg_peer_create():
         shadowrocket_rules = ''
         shadowrocket_fields = {}
         try:
-            lan_cidr = cfg_now.get('lan_subnet4') or '192.168.1.0/24'
+            lan_cidr = _wg_lan_cidr(cfg_now)
             client_conf = wg_vpn.build_client_conf(
                 wg_now, peer, secrets, lan_cidr=lan_cidr)
             qr_svg_text = qr_svg.make_qr_svg(client_conf)
@@ -18446,7 +18487,7 @@ def api_wg_peer_config(peer_id):
             return jsonify({'success': False, 'code': 'WG_PEER_NOT_FOUND',
                             'message': '设备不存在'}), 404
         secrets = wg_vpn.load_wg_secrets()
-        lan_cidr = cfg.get('lan_subnet4') or '192.168.1.0/24'
+        lan_cidr = _wg_lan_cidr(cfg)
         client_conf = wg_vpn.build_client_conf(
             wg_cfg, peer, secrets, lan_cidr=lan_cidr)
         svg = qr_svg.make_qr_svg(client_conf)
